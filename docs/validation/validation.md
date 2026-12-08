@@ -66,7 +66,7 @@ When validation fails, throw `ValidationException`:
 throw ValidationException(data, errors, "Request validation failed")
 ```
 
-The core `KtorExceptionHandler` converts this into an RFC 7807 `ProblemDetail` response with field errors in the extension data.
+The core `DefaultKtorExceptionHandler` converts this into an RFC 7807 `ProblemDetail` response with field errors in the extension data.
 
 ## JSON validation
 
