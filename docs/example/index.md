@@ -1,6 +1,6 @@
 # Example Application
 
-`ktor-batterypack-example` is a complete Ktor backend built from the batterypack modules: a plant-care API with users, wallets and plant identification, backed by PostgreSQL and Redis, protected by OpenID Connect, and tested against real containers. It lives in the [library repository](https://github.com/kamil-perczynski/ktor-batterypack/tree/0.0.14-alpha/ktor-batterypack-example) and is the code most snippets in this documentation are taken from.
+`ktor-batterypack-example` is a complete Ktor backend built from the batterypack modules: a plant-care API with users, wallets and plant identification, backed by PostgreSQL and Redis, protected by OpenID Connect, and tested against real containers. It lives in the [library repository](https://github.com/kamil-perczynski/ktor-batterypack/tree/0.0.15-alpha/ktor-batterypack-example) and is the code most snippets in this documentation are taken from.
 
 It shows how these pieces fit together in one application:
 
@@ -31,7 +31,7 @@ docker-compose up -d postgres redis
 
 The committed `application.yaml` already points at them: `jdbc:postgresql://localhost:5432/ktordb` with user `ktor`, and Redis on `localhost:6379`.
 
-The two OIDC secrets come from the environment. `main` also loads a `.env` file from the working directory into system properties, so during development they can live there:
+The two OIDC secrets come from the environment. `main` also loads a `.env` file from the working directory into system properties, so during development they can live in the repository root:
 
 ```bash
 # .env, never commit it
@@ -41,14 +41,13 @@ OIDC_STATE_ENCRYPTION_KEY=...   # exactly 32 characters
 
 The state key is used for AES-256-GCM. A key of any other length makes Ktor's `OidcStateEncryptionKey` throw while the OIDC provider is created, and the boot fails.
 
-Run `io.github.kperczynski.MainKt` (`src/main/kotlin/main.kt`) from your IDE. The module doesn't apply Gradle's `application` plugin, so there's no `run` task. From the command line, build the [Docker distribution](/gradle-plugin/docker-dist) and start it with `java`:
+Then start the application from the repository root:
 
 ```bash
-./gradlew :ktor-batterypack-example:dockerDist
-java --enable-native-access=ALL-UNNAMED \
-  -cp "ktor-batterypack-example/build/docker-dist/app/*:ktor-batterypack-example/build/docker-dist/lib/*" \
-  io.github.kperczynski.MainKt
+./gradlew :ktor-batterypack-example:run
 ```
+
+The module applies Gradle's `application` plugin with `io.github.kperczynski.MainKt` as the main class and `--enable-native-access=ALL-UNNAMED` as a JVM flag. The `run` task's working directory is the repository root, so `main` finds the `.env` file there. To start `MainKt` (`src/main/kotlin/main.kt`) from an IDE instead, set the working directory to the repository root too. Otherwise the `.env` file isn't loaded, the state key is empty, and the boot fails.
 
 On startup, Liquibase applies the migrations and the stream consumers join their groups. Then the server listens on port 8080:
 
@@ -80,7 +79,7 @@ The dependency rule is `controllers → domain ← infra`: services depend on re
 
 ## Wiring
 
-`KtorFrameApplicationServer.kt` is the Ktor module named in `application.yaml`. It hands the profiles to `loadConfig`, registers the Koin application, turns on `@Timed` sampling, and serves the static UI and the webjars:
+`KtorFrameApplicationServer.kt` is the Ktor module named in `application.yaml`. It hands the profiles to `loadConfig`, registers the Koin application, turns on `@Timed` sampling, trusts the `X-Forwarded-*` headers of one reverse proxy, and serves the static UI and the webjars:
 
 ```kotlin
 fun Application.configureServer() {
@@ -94,6 +93,9 @@ fun Application.configureServer() {
         koinApp.withConfiguration<KtorFrameApp>()
         enableTimedMethodsSampling(koinApp)
 
+        install(XForwardedHeaders) {
+            useLastProxy()
+        }
         install(Webjars)
 
         routing {
@@ -102,6 +104,8 @@ fun Application.configureServer() {
     }
 }
 ```
+
+With `XForwardedHeaders`, `request.origin` reports the scheme and host the browser used instead of those of the TLS-terminating proxy in front of the application. The auth cookies' `Secure` flag and Ktor's OIDC callback URL are derived from it (see [Behind a reverse proxy](/recipes/oidc-browser-login#behind-a-reverse-proxy)).
 
 `KtorFrameApp.kt` lists the modules:
 
@@ -218,9 +222,19 @@ All routes below require the permission in the last column.
 | Method | Path | Response | Permission |
 |--------|------|----------|------------|
 | GET | `/api/wallets/{id}` | `200` with the wallet | `wallet:read` |
-| GET | `/api/wallets/topup?amount=&walletId=&userId=` | `202` with the wallet before the top-up | `wallet:topup` |
+| POST | `/api/wallets/topup` | `202` with the wallet before the top-up | `wallet:topup` |
 
-`amount` is required, and either `walletId` or `userId` must be given. When `walletId` doesn't exist and `userId` is given, a new wallet with a zero balance and a generated id is created for that user. When neither id is given, or only an unknown `walletId`, the response is `422`.
+The top-up takes a JSON body:
+
+```bash
+curl -i -X POST http://localhost:8080/api/wallets/topup \
+  --cookie "access_token=eyJ..." \
+  -H "Content-Type: application/json" \
+  -d '{"walletId": 1, "amount": 25.50}'
+# HTTP/1.1 202 Accepted
+```
+
+`amount` is required, must be at least `0.01`, and is rounded to two decimal places. `walletId` and `userId` are optional, each between 0 and 4294967295. The generated `WalletApiValidator` checks these rules before the body is bound, and a violation answers `400` with the failed constraints. When `walletId` doesn't exist and `userId` is given, a new wallet with a zero balance and that id is created for the user. When neither id is given, or only an unknown `walletId`, the response is `422`.
 
 **Plants.** Plants are created by identification: the uploaded images, at most three, go to the external Florin service through the [HTTP client](/core/http-client), and the result is stored. Uploads are parsed with [`MultipartParser`](/core/multipart).
 
@@ -234,7 +248,19 @@ All routes below require the permission in the last column.
 
 **Invoices.** `POST /invoices` (`invoice:create`) validates a large nested document and echoes it. It's the example for polymorphic JSON validation: a contract party is one of five types, selected by its `type` property, and the receiver and producer parties share one `Address` type.
 
-**Auth.** `/auth/user-info`, `/auth/refresh-auth` and `/auth/sign-out` are implemented and described in the [OIDC recipe](/recipes/oidc-browser-login#refresh-and-sign-out). They read the token cookies themselves instead of using the authentication scheme. The other `/auth/*` operations in `api.yaml`, such as `classic-auth` or `register-user-init`, are routed but not implemented, and answer with a `500` problem detail.
+**Auth.** `GET /auth/user-info`, `POST /auth/refresh-auth` and `GET /auth/sign-out` are implemented and described in the [OIDC recipe](/recipes/oidc-browser-login#refresh-and-sign-out). They read the token cookies themselves instead of using the authentication scheme. The other `/auth/*` operations in `api.yaml`, such as `classic-auth` or `register-user-init`, are routed but not implemented. They call Kotlin's `TODO()`, which throws `NotImplementedError`, and the example's `NotImplementedExceptionHandler` turns that into a `501`:
+
+```json
+{
+  "type": "NOT_IMPLEMENTED",
+  "title": "Not Implemented",
+  "status": 501,
+  "detail": "This operation is not implemented in the example application",
+  "instance": "/auth/auth-init"
+}
+```
+
+A few plant and care-task operations in `api.yaml` have no route at all, such as `DELETE /api/plants/{plantId}`. Their summary in the spec says so.
 
 ## Events
 
@@ -248,19 +274,19 @@ The services publish to three streams with [`RedisStreamPublisher`](/redis/redis
 
 The user and plant listeners only log. The wallet top-up is where the stream does real work:
 
-1. `GET /api/wallets/topup` publishes `WALLET_TOPUP_REQUESTED` with the requested amount and answers `202` with the unchanged wallet.
+1. `POST /api/wallets/topup` publishes `WALLET_TOPUP_REQUESTED` with the requested amount and answers `202` with the unchanged wallet.
 2. `WalletEventsListener` receives the event and adds the amount to the balance in the database.
 3. It publishes `WALLET_BALANCE_CHANGED`, whose `amount` is the new balance, not the top-up.
 
 The balance therefore changes a few milliseconds after the response. A client that reads the wallet right after `202` can still see the old balance. If the instance stops between steps 1 and 2, the event isn't lost: it stays in the stream, and an event that was already delivered is reclaimed by another instance after about a minute (see [delivery guarantees](/redis/redis-streams#delivery-guarantees)).
 
-`application.yaml` sets `redis.fetcher.consumerGroup: ktor-example`, but the property is `redis.streams.fetcher.consumerGroup`, so the key is ignored and all three listeners join the `default` group.
+All three listeners join the `ktor-example` consumer group, set in `application.yaml` with `redis.streams.fetcher.consumerGroup`. Every instance joins the same group, so each event is handled by one instance only (see [consumer groups](/redis/redis-streams#consumer-groups)).
 
 ## Browser UI
 
 `src/main/resources/static` holds a small htmx UI: plants, plant identification with image upload, wallets, users, and a signed-in page with the user's info and a token refresh button. The pages call the same JSON API as everything else, with the cookie the browser already has. The [htmx UI](/recipes/htmx-ui) recipe builds the same setup step by step.
 
-**API docs** in the navigation opens `swagger-ui.html`, which renders `schema/api.yaml` with the Swagger UI webjar. See the [Swagger UI](/recipes/swagger-ui) recipe. "Try it out" works only for routes the browser's cookie authorizes, because the API reads the token from the cookie, not from an `Authorization` header.
+**API docs** in the navigation opens `swagger-ui.html`, which renders `schema/api.yaml` with the Swagger UI webjar. See the [Swagger UI](/recipes/swagger-ui) recipe. The spec declares its authentication as `CookieAuth`, the `access_token` cookie, because that's where the API reads the token from. "Try it out" therefore runs as whoever is signed in in that browser.
 
 ## Integration tests
 
@@ -293,7 +319,7 @@ assertThat(response.status).isEqualTo(HttpStatusCode.Forbidden)
 
 Event assertions use collectors in the `test` consumer group, such as `WalletEventsMessageCollector`. They receive a copy of every event while the production listeners keep handling them, so the wallet tests see both events of a top-up and then check the balance in the database.
 
-The test application differs from the real one in two ways: its module, `TestKtorFrameAppModule`, also includes `TestRedisModule`, and the `configureKtorServer` lambda in `KtorBatteriesIT` neither calls `enableTimedMethodsSampling` nor serves the static UI.
+The test application differs from the real one in two ways: its module, `TestKtorFrameAppModule`, also includes `TestRedisModule`, and the `configureKtorServer` lambda in `KtorBatteriesIT` only registers Koin. It doesn't call `enableTimedMethodsSampling`, install `XForwardedHeaders` or serve the static UI. `SwaggerUiPageTest` serves the static files on its own and checks that every webjar asset the Swagger UI page references resolves.
 
 ## Building the image
 
@@ -305,15 +331,15 @@ docker build -t ktor-batterypack:latest .
 
 `build` runs the integration tests too, so it needs Docker. It also produces `build/docker-dist` (see [Docker Distribution](/gradle-plugin/docker-dist)), which the committed `Dockerfile` copies. That `Dockerfile` was generated by `bootstrapDockerfile`; running the task again overwrites it (see [Bootstrap Docker Files](/gradle-plugin/bootstrap-docker-files)).
 
-The `ktor-batterypack` service in `docker-compose.yml` runs this image with the `docker` profile on port 18080, with a 256 MB memory limit. `application-docker.yaml` points the database and Redis at the Compose service names. The service doesn't pass the OIDC secrets, so add `COGNITO_CLIENT_SECRET` and `OIDC_STATE_ENCRYPTION_KEY` to its environment before you start it.
+The `ktor-batterypack` service in `docker-compose.yml` runs this image with the `docker` profile on port 18080, with a 256 MB memory limit, after the `postgres` and `redis` services. `application-docker.yaml` points the database and Redis at the Compose service names. The service passes `COGNITO_CLIENT_SECRET` and `OIDC_STATE_ENCRYPTION_KEY` through from your shell, or from the `.env` file next to `docker-compose.yml`. Without them, both are empty, and the boot fails on the empty state key.
 
 ## Security notes
 
 - **The committed secrets are development values.** `application.yaml` holds the local database password, and `application-test.yaml` holds a state encryption key and a client secret for tests. None of them may reach a deployed environment. Production secrets belong in environment variables, as the OIDC secrets already are.
 - **Keep `.env` out of version control.** It holds the Cognito client secret, and `main` loads it from the working directory without complaint.
-- **The top-up is a `GET`.** It changes state, and the access token travels in a `SameSite=Lax` cookie, which browsers send on top-level `GET` navigations from other sites. A link on another site that a signed-in admin follows therefore tops up a wallet. State-changing routes must use `POST`, `PUT`, `PATCH` or `DELETE`.
-- **The stub routes are reachable without a token.** The unimplemented `/auth/*` operations throw `NotImplementedError`, which the exception handler turns into a `500` and logs at ERROR, so anyone can fill your logs with them. Remove routes you don't implement.
-- **The htmx UI loads htmx and Mustache from unpkg** without `integrity` attributes, so a compromised CDN would run its script on your origin. Swagger UI comes from the webjar and isn't affected. See the [htmx UI security notes](/recipes/htmx-ui#security-notes).
+- **Sign-out is a `GET`.** The access token travels in a `SameSite=Lax` cookie, which browsers send on top-level `GET` navigations from other sites, so a link on another site can sign a user out. That's an annoyance, not a data change. Every route that changes data, including the wallet top-up and the token refresh, takes `POST`, `PUT`, `PATCH` or `DELETE`, and Lax cookies don't go with those cross-site.
+- **`XForwardedHeaders` trusts whoever sends the headers.** Behind exactly one proxy that sets them, that's correct. If clients can reach the application directly, they can claim any scheme and host, and the logged client address becomes whatever they put in `X-Forwarded-For`. Keep the port reachable only through the proxy (see [Behind a reverse proxy](/recipes/oidc-browser-login#behind-a-reverse-proxy)).
+- **The htmx UI loads htmx and Mustache from unpkg.** Both are pinned to one version with an `integrity` hash, so a changed file is refused by the browser instead of running on your origin. The UI then stops working until you update the hash. Swagger UI comes from the webjar. See the [htmx UI security notes](/recipes/htmx-ui#security-notes).
 - See also the security notes in [Authorization](/security/authz#security-notes), [OIDC Browser Login](/recipes/oidc-browser-login#security-notes) and [Metrics](/observability/metrics#security-notes).
 
 ## See also
