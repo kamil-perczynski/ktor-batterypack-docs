@@ -43,7 +43,7 @@ dependencies {
 }
 ```
 
-The Batterypack [version catalog](/version-catalog/) pins Swagger UI, 5.32.15 in 0.0.14-alpha. Ktor's own catalog provides the plugin.
+The Batterypack [version catalog](/version-catalog/) pins Swagger UI, 5.32.15 in 0.0.15-alpha. Ktor's own catalog provides the plugin.
 
 ## Step 2: put the spec on the classpath
 
@@ -126,27 +126,43 @@ Create `src/main/resources/static/swagger-ui.html`:
 </html>
 ```
 
-1. Asset paths without the version. The `Webjars` plugin looks up a file by the end of its path, so `swagger-ui/swagger-ui.css` finds `swagger-ui/5.32.15/swagger-ui.css`. The example page spells out `5.32.15` in every path. That works until the catalog moves to a new Swagger UI version: the old paths stop matching, every asset answers `404`, and the page stays blank.
+1. Asset paths without the version. The `Webjars` plugin looks up a file by the end of its path, so `swagger-ui/swagger-ui.css` finds `swagger-ui/5.32.15/swagger-ui.css`. A path that spells out `5.32.15` works only until the catalog moves to a new Swagger UI version: then every asset answers `404`, and the page stays blank.
 2. The spec, relative to the page. `urls` takes a list, so one page can offer several specs in a drop-down.
 3. Turns off the validator badge. By default, Swagger UI asks `validator.swagger.io` to validate your spec, which sends the spec's URL to a third party.
 
-The example page also loads the webjar's `swagger-initializer.js`. That file sets its own `window.onload`, which opens the Swagger Petstore demo spec. The page's script assigns `window.onload` after it, so the demo never loads, and the file does nothing. Leave it out.
+The webjar also contains `swagger-initializer.js`, the script of Swagger UI's own `index.html`. Don't load it from your page. It sets its own `window.onload`, which opens the Swagger Petstore demo spec, and whichever of the two scripts assigns `window.onload` last decides which spec the page shows.
+
+The example's page is the same, plus favicons and one more display option. Its `SwaggerUiPageTest` loads the page and requests every `webjars/` path it references, so a broken asset path fails the build instead of blanking the page.
 
 ## Step 5: run it
 
+For the example application, from the library repository's root:
+
 ```bash
-./gradlew run
+docker-compose up -d postgres redis
+./gradlew :ktor-batterypack-example:run
 ```
 
-Then open `http://localhost:8080/swagger-ui.html`. The example application also needs PostgreSQL and Redis; see [Running the example](/example/#running-the-example).
+Then open `http://localhost:8080/swagger-ui.html`. The example also needs its OIDC secrets to start; see [Running the example](/example/#running-the-example).
 
 ### "Try it out" and authentication
 
 "Try it out" sends requests from the browser to the same origin as the page, so the browser attaches the application's cookies. In the example, the API authenticates with an `httpOnly` access-token cookie set by the browser login. Sign in through `/login.html` first, and every "Try it out" request runs as that user. Without signing in, protected operations answer `401`.
 
-The example's spec declares a `BearerAuth` scheme, so Swagger UI shows an "Authorize" button. In the example, it has no effect. The OIDC provider reads the token with a custom `tokenExtractor` from the cookie, and when a `tokenExtractor` is set, Ktor ignores the `Authorization` header entirely. If your application takes bearer tokens from the header, "Authorize" works as Swagger UI intends.
+Declare the authentication your server actually uses. The example's spec declares a `CookieAuth` scheme, an `apiKey` in the `access_token` cookie:
 
-Swagger UI shows every operation in the spec, whether a controller implements it or not. The example's spec describes more endpoints than the example implements, and "Try it out" answers `404` for the rest.
+```yaml
+components:
+  securitySchemes:
+    CookieAuth:
+      type: apiKey
+      in: cookie
+      name: access_token
+```
+
+Swagger UI lists it under "Authorize", but can't send it: requests go out through the browser's `fetch`, which isn't allowed to set a `Cookie` header, so a value typed there has no effect. The browser's own cookie from the login is what authenticates the requests. A spec that declared a bearer scheme instead would offer a token field that does nothing, because the example's OIDC provider reads the token only from the cookie (see [OIDC Browser Login](/recipes/oidc-browser-login#configure-the-provider)). If your application takes bearer tokens from the `Authorization` header, declare `type: http` with `scheme: bearer`, and "Authorize" works as Swagger UI intends.
+
+Swagger UI shows every operation in the spec, whether a controller implements it or not. Keep the spec to what the application serves, or say in an operation's `summary` that it isn't implemented, as the example does for a few plant and care-task operations. The example's routed but unimplemented `/auth/*` operations answer `501`.
 
 ## Security notes
 
@@ -162,7 +178,7 @@ This document covered:
 1. adding the `Webjars` plugin and the Swagger UI webjar from the version catalog,
 2. serving the generator's input spec and a static page with `staticResources`,
 3. a version-independent Swagger UI page,
-4. how "Try it out" authenticates, and why "Authorize" does nothing in the example.
+4. how "Try it out" authenticates with the browser's cookie, and declaring the scheme the server actually uses.
 
 ## See also
 

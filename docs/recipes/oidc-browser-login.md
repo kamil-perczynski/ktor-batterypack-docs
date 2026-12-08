@@ -24,7 +24,7 @@ browser                     your application                       identity prov
 - `/oidc/cognito/login` and `/oidc/cognito/callback` are routes installed by Ktor's `Oidc` plugin.
 - After the callback, the access token lives in an `HttpOnly` cookie. JavaScript can't read it, and the browser sends it with every same-site request.
 - API routes read the token from that cookie, verify it locally against the provider's keys, and check a permission from [`authz.groups`](/security/authz#configuration).
-- `/auth/refresh-auth` swaps the refresh token for new tokens, and `/auth/sign-out` revokes the refresh token and clears the cookies.
+- `POST /auth/refresh-auth` swaps the refresh token for new tokens, and `GET /auth/sign-out` revokes the refresh token and clears the cookies.
 
 ## What you need
 
@@ -64,6 +64,7 @@ data class OidcProps(
     val stateEncryptionKey: String? = null,
     val accessTokenCookieName: String = "access_token",
     val refreshTokenCookieName: String = "refresh_token",
+    val refreshTokenMaxAgeSeconds: Long = 2592000L,
 )
 ```
 
@@ -78,7 +79,7 @@ oidc:
   clientSecret: "${COGNITO_CLIENT_SECRET:-}"
 ```
 
-`issuer` is what the tokens are checked against. `baseUrl` is the provider's domain for the endpoints the plugin doesn't call itself, such as userinfo, token refresh and logout. The two secrets come from the environment.
+`issuer` is what the tokens are checked against. `baseUrl` is the provider's domain for the endpoints the plugin doesn't call itself, such as userinfo, token refresh and logout. The two secrets come from the environment. `refreshTokenMaxAgeSeconds` is the refresh cookie's lifetime, `2592000` by default. This corresponds to 30 days, Cognito's default refresh token validity. Match it to your provider's setting (see [Refresh and sign out](#refresh-and-sign-out)).
 
 Then register the provider. `OidcProviderFactory` installs the `Oidc` plugin on the Ktor `Application` and configures one identity provider named `cognito`:
 
@@ -154,7 +155,7 @@ After the callback has verified the ID token, Ktor calls `onAuthenticated` with 
 @Singleton
 class OidcCallbacks(private val authCookies: OidcAuthCookies) {
     suspend fun onAuthenticated(call: RoutingCall, oidcId: OidcToken.Id) {
-        authCookies.write(call, oidcId.accessToken, oidcId.refreshToken, toMaxAge(oidcId.claims))
+        authCookies.write(call, oidcId.accessToken, toMaxAge(oidcId.claims), oidcId.refreshToken)
         call.respondRedirect("/")
     }
 }
@@ -166,23 +167,55 @@ private fun toMaxAge(claims: TokenClaims): Long {
 }
 ```
 
-The cookies expire together with the ID token. `OidcAuthCookies` sets the same attributes on both cookies:
+`OidcAuthCookies` writes the two cookies with different lifetimes. The access token cookie expires together with the ID token. The refresh token cookie lives for `refreshTokenMaxAgeSeconds`, and is only written when the provider returned a refresh token:
 
 ```kotlin
+fun write(call: ApplicationCall, accessToken: String, accessTokenMaxAgeSeconds: Long, refreshToken: String?) {
+    append(call, props.accessTokenCookieName, accessToken, accessTokenMaxAgeSeconds)
+    if (!refreshToken.isNullOrBlank()) {
+        append(call, props.refreshTokenCookieName, refreshToken, props.refreshTokenMaxAgeSeconds)
+    }
+}
+
 private fun append(call: ApplicationCall, name: String, value: String, maxAgeSeconds: Long) {
     call.response.cookies.append(
         name,
         value,
         maxAge = maxAgeSeconds,
-        secure = call.request.local.scheme == "https",
-        httpOnly = true,                            // no access from JavaScript
+        secure = call.request.origin.scheme == "https",  // the browser's scheme, see below
+        httpOnly = true,                                 // no access from JavaScript
         path = "/",
-        extensions = mapOf("SameSite" to "Lax")     // not sent on cross-site POSTs
+        extensions = mapOf("SameSite" to "Lax")          // not sent on cross-site POSTs
     )
 }
 ```
 
-**`secure` follows the scheme the application sees.** Behind a load balancer that terminates TLS, the application receives plain HTTP, `local.scheme` is `http`, and the cookies go out without the `Secure` flag. Use `call.request.origin.scheme` together with Ktor's `XForwardedHeaders` plugin, or set `secure = true` outside local development.
+The `Secure` flag follows the scheme the browser used. On plain-HTTP local development, the cookies go out without it, so `http://localhost:8080` keeps working in every browser.
+
+### Behind a reverse proxy
+
+In production, a load balancer or ingress usually terminates TLS and forwards plain HTTP. Without help, the application sees `http`, the cookies go out without `Secure`, and the browser would also send them over an unencrypted connection to the same host. `call.request.origin` only reports the browser's scheme when Ktor's `XForwardedHeaders` plugin reads it from the proxy's `X-Forwarded-Proto` header:
+
+```kotlin
+dependencies {
+    implementation(ktorLibs.server.forwardedHeader)
+}
+```
+
+```kotlin
+configureKtorServer { ktorApp, koinApp, profiles ->
+    // ...
+    install(XForwardedHeaders) {
+        useLastProxy()
+    }
+}
+```
+
+The same fix applies to the login itself. Ktor's `Oidc` plugin builds the callback URL it sends to the provider from `request.origin`. Behind a proxy without the plugin, that's `http://<internal host>/oidc/cognito/callback`, which doesn't match the URL registered at the provider, so the provider refuses the login with a redirect mismatch error.
+
+`useLastProxy()` takes the last value of each `X-Forwarded-*` header, the one appended by the proxy closest to the application. That's right for exactly one proxy. With a chain, such as a CDN in front of a load balancer, see Ktor's [forwarded headers documentation](https://ktor.io/docs/server-forward-headers.html) for `skipLastProxies` and `skipKnownProxies`.
+
+**The plugin trusts whoever sends the headers.** If the application's port is reachable without the proxy, a client can claim any scheme and host, and `origin.remoteHost`, which logs and metrics may use, becomes whatever it puts in `X-Forwarded-For`. Keep the port reachable only through the proxy, for example with a Kubernetes `NetworkPolicy` or a security group.
 
 When the callback fails, for example because the state cookie expired or the code was already used, Ktor answers `401`, and core's [401 status mapping](/core/exceptions#the-built-in-mappings) turns it into the `UNAUTHORIZED` problem detail.
 
@@ -233,7 +266,7 @@ A request without a valid cookie gets `401` before the handler runs. A request w
 
 The example's `OidcController` adds the endpoints around the login. They call the provider through an HTTP client from [`KtorHttpClientFactory`](/core/http-client), with timeouts of 250 milliseconds to connect and one second to read.
 
-**Refreshing** swaps the refresh token for new tokens and rewrites both cookies:
+**Refreshing** is a `POST` to `/auth/refresh-auth`. It swaps the refresh token for new tokens and rewrites the cookies:
 
 ```kotlin
 override suspend fun refreshAuth(): AckDto {
@@ -243,13 +276,17 @@ override suspend fun refreshAuth(): AckDto {
 
     val tokens = idpClient.refreshTokens(refreshToken)
 
-    authCookies.write(call, tokens.accessToken, tokens.refreshToken, tokens.expiresIn)
+    authCookies.write(call, tokens.accessToken, tokens.expiresIn, tokens.refreshToken)
 
     return AckDto(ok = true)
 }
 ```
 
-The refresh token cookie gets the same lifetime as the access token, so it disappears at the same moment. The browser has to refresh *before* the access token expires. A user who comes back later has to log in again. The example's `/auth/user-info` response reports `soonToExpire` five minutes before expiry, and its profile page shows an "Expiring soon" badge and a **Refresh session** button. When the provider's refresh response contains no new refresh token, the refresh cookie isn't rewritten and keeps its original expiry, so the next refresh only works until then.
+Without a refresh cookie, the response is `422` with the code `REFRESH_TOKEN_MISSING`. A `GET` answers `405`. Refreshing sets new cookies, so it's kept off `GET`, where a link on another site could trigger it (see [Security notes](#security-notes)).
+
+The refresh cookie outlives the access token. When the access token cookie has expired, the browser still holds the refresh token for up to 30 days and can get a new access token without a new login. The example's `/auth/user-info` response reports `soonToExpire` five minutes before expiry, and its profile page shows an "Expiring soon" badge and a **Refresh session** button.
+
+Cognito doesn't rotate refresh tokens by default, so its refresh response contains no new refresh token. The refresh cookie then isn't rewritten and keeps the expiry from the login. After 30 days, the refresh token and its cookie expire together, and the user logs in again. If `refreshTokenMaxAgeSeconds` is longer than the provider's refresh token validity, the cookie outlives the token, and a refresh with it fails with `401`.
 
 **Signing out** revokes the refresh token at the provider, clears the cookies, and redirects to the provider's logout page so that its own session ends too:
 
@@ -284,13 +321,14 @@ class IdpHttpClientExceptionHandler : KtorExceptionHandler {
 
     override fun register(it: StatusPagesConfig) {
         it.exception<IdpHttpClientException> { call, cause ->
+            log.warn("Identity provider call failed for {}: {}", call.request.uri, cause.message, cause)
             call.respond(
                 HttpStatusCode.Unauthorized,
                 ProblemDetail(
                     type = "ACCESS_TOKEN_INVALID",
                     title = "Unauthorized",
                     status = 401,
-                    detail = cause.message,
+                    detail = "Authentication with the identity provider failed",  // never the provider's text
                     instance = call.request.uri
                 )
             )
@@ -298,6 +336,8 @@ class IdpHttpClientExceptionHandler : KtorExceptionHandler {
     }
 }
 ```
+
+The client sees the same fixed `detail` whatever went wrong. The provider's status, and why parsing failed, go to the log at WARN. The exception message carries only the status, such as `Failed to refresh tokens: status=400 Bad Request`, never the provider's response body.
 
 A missing cookie is reported differently: `ErrorCodeException(OidcErrorCode.ACCESS_TOKEN_MISSING)` maps to [`422`](/core/exceptions#business-rules-errorcode-and-errorcodeexception) with the code as `type`.
 
@@ -371,16 +411,16 @@ The tokens go through the real verification: signature, issuer, audience and exp
 
 ## Running the application
 
-Set the two secrets, start the dependencies and the application:
+Set the two secrets, then start the dependencies and the example from the repository root:
 
 ```bash
 export COGNITO_CLIENT_SECRET=...
 export OIDC_STATE_ENCRYPTION_KEY=...   # 32 characters
-docker-compose up -d
-./gradlew run
+docker-compose up -d postgres redis
+./gradlew :ktor-batterypack-example:run
 ```
 
-The example's `main` also loads a `.env` file, if there is one, into system properties, so the two values can live there during development.
+The example's `main` also loads a `.env` file from the working directory, if there is one, into system properties, so the two values can live there during development. The `run` task's working directory is the repository root, so that's where the file goes.
 
 Open `http://localhost:8080/login.html` and choose **Continue with Cognito**, which links to `/oidc/cognito/login`. After signing in, the provider redirects back to the callback, the cookies are set, and you land on `/`. Call a protected route from the same browser:
 
@@ -398,10 +438,12 @@ curl -i --cookie "access_token=eyJ..." http://localhost:8080/api/plants
 
 ## Security notes
 
-- **Keep state-changing routes off `GET`.** `SameSite=Lax` keeps the cookies off cross-site `POST`, `PUT` and `DELETE` requests, which protects against cross-site request forgery. It still sends them when a user follows a link from another site, which is a `GET`. A `GET` that changes data, such as the example's `/api/wallets/topup`, can be triggered by a link on any page.
+- **Keep state-changing routes off `GET`.** `SameSite=Lax` keeps the cookies off cross-site `POST`, `PUT` and `DELETE` requests, which protects against cross-site request forgery. It still sends them when a user follows a link from another site, which is a `GET`. A `GET` that changes data can be triggered by a link on any page. That's why the example's token refresh and wallet top-up are `POST`s. Its sign-out is still a `GET`, so a link on another site can sign a user out.
+- **`Secure` cookies behind a proxy need `XForwardedHeaders`, and that plugin needs a closed port.** Without the plugin, cookies go out without `Secure` behind a TLS-terminating proxy. With it, anyone who reaches the application directly can forge the forwarded headers. See [Behind a reverse proxy](#behind-a-reverse-proxy).
+- **Keep the refresh cookie no longer than the refresh token.** It's the long-lived credential: anyone holding it gets new access tokens until it expires or is revoked. The 30-day default matches Cognito's default; shorten both together if your users sign in on shared devices.
 - **Signing out doesn't invalidate the access token.** It's a self-contained JWT, verified locally, so a copy of it stays valid until it expires. Revoking the refresh token stops new access tokens, not the current one. Keep access token lifetimes short.
 - **The client secret and the state key are secrets.** Load them from the environment or a secret store, as the example does, and never commit them. The test profile's values are throwaway keys for a host that doesn't exist.
-- **Check what the provider puts in error bodies before logging them.** `OidcIdpClient` logs the full response body at ERROR when a call fails, and the exception message, which carries the same body, ends up in the `401` response's `detail`.
+- **Check what the provider puts in error bodies before logging them.** The `401` response never contains the provider's text, but `OidcIdpClient` still logs the full response body at ERROR when a call fails. Make sure your log pipeline may hold whatever your provider returns there.
 
 ## Summary
 
@@ -410,8 +452,9 @@ This recipe covered:
 1. registering an OpenID Connect provider with Ktor's `Oidc` plugin and logging in through the authorization code flow,
 2. keeping the tokens in `HttpOnly`, `SameSite=Lax` cookies and reading the access token from them,
 3. mapping the verified token to `JwtAuth` and checking permissions with `ktor-batterypack-authz`,
-4. refreshing tokens, signing out, and mapping provider errors to `401`,
-5. testing protected routes with locally signed tokens and no network.
+4. setting `Secure` cookies and the right callback URL behind a TLS-terminating proxy,
+5. refreshing tokens, signing out, and mapping provider errors to `401`,
+6. testing protected routes with locally signed tokens and no network.
 
 ## See also
 

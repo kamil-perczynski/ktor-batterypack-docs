@@ -34,7 +34,7 @@ The `201` response's JSON is rendered through the page's `tpl-user-created` temp
 - JSON endpoints, ideally [generated from an OpenAPI spec](/core/openapi-generator).
 - Static resources served at `/`. That's one line in the `configureKtorServer` lambda, shown in [the Swagger UI recipe](/recipes/swagger-ui#step-3-serve-the-static-files-and-the-webjar): `staticResources(remotePath = "/", basePackage = "static")`.
 - For protected endpoints, authentication that a browser sends on its own. The example uses an `httpOnly` access-token cookie set by its OIDC login.
-- htmx 2 and Mustache 4. The example loads htmx 2.0.4 and Mustache 4.2.0 from unpkg. See [Security notes](#security-notes) before you copy that.
+- htmx 2 and Mustache 4. The example loads htmx 2.0.4 and Mustache 4.2.0 from unpkg, pinned with `integrity` hashes. See [Security notes](#security-notes) for what that does and doesn't protect.
 
 ## Step 1: a page
 
@@ -44,12 +44,22 @@ Every page has the same head and a placeholder for the shared header:
 <head>
     <meta charset="UTF-8">
     <link rel="stylesheet" href="/ui/app.css">
-    <script src="https://unpkg.com/htmx.org@2.0.4"></script>
-    <script src="https://unpkg.com/mustache@4.2.0/mustache.min.js"></script>
+    <script src="https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js"
+            integrity="sha384-HGfztofotfshcF7+8n44JQL2oJmowVChPTg48S+jvZoztPfvwD79OC/LTtG6dMp+"
+            crossorigin="anonymous"></script>
+    <script src="https://unpkg.com/mustache@4.2.0/mustache.min.js"
+            integrity="sha384-WASZCYHGuIg0bwkJEH65mhmbKS1x4/VKI2bzElPKmL5B3e0UaH45nIdqOm+BUuRA"
+            crossorigin="anonymous"></script>
     <script src="/ui/app.js"></script>
 </head>
 <body>
 <div class="header-placeholder" hx-get="/ui/nav.html" hx-trigger="load" hx-swap="outerHTML"></div>
+```
+
+The `integrity` attribute holds the SHA-384 hash of the exact file. The browser refuses to run a script whose content doesn't match, so the URL must point at one fixed file: a full version and a file path, not `htmx.org@2` or a bare package name that redirects. `crossorigin="anonymous"` is required for the check on a cross-origin script; without it, the browser blocks the script. When you upgrade, compute the new hash from the new file:
+
+```bash
+curl -s https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js | openssl dgst -sha384 -binary | openssl base64 -A
 ```
 
 When the page loads, htmx fetches `/ui/nav.html` and replaces the placeholder with it. That static fragment is the only HTML htmx ever fetches. Everything else is JSON.
@@ -171,9 +181,11 @@ The same mechanism handles permissions. A user without the right permission who 
 
 ## Running the application
 
+From the library repository's root:
+
 ```bash
-docker-compose up -d   # PostgreSQL and Redis
-./gradlew run
+docker-compose up -d postgres redis
+./gradlew :ktor-batterypack-example:run
 ```
 
 Then open `http://localhost:8080/`. Pages that call protected endpoints need a signed-in user, which in the example requires its OIDC configuration. See [Running the example](/example/#running-the-example).
@@ -181,8 +193,8 @@ Then open `http://localhost:8080/`. Pages that call protected endpoints need a s
 ## Security notes
 
 - <span v-pre>**Mustache escapes HTML, but not JavaScript.** `{{name}}` escapes `<`, `>`, `&` and quotes, so an API value can't inject markup. Never use `{{{name}}}` or `{{& name}}` for data from the API, because those skip escaping. Escaping doesn't protect event handler attributes, though. The browser decodes `&#39;` back to `'` before running `onclick="showUser('{{id}}')"`, so a string value placed there can break out of the quotes and run code. The example only puts numeric IDs in such attributes. For strings, put the value in a `data-*` attribute and read it from code.</span>
-- **Keep state changes off `GET`.** The access-token cookie is `SameSite=Lax`. Browsers don't send it on cross-site `POST`, `PUT` or `DELETE` requests, and a cross-site page can't send a JSON body without a CORS preflight. Writes through the API are therefore safe from cross-site request forgery. A cross-site link, however, is a top-level `GET` navigation, and Lax cookies go with it. Any `GET` endpoint that changes data can be triggered by a link on another site. The example's wallet top-up, `GET /api/wallets/topup`, is one: a signed-in user with the `WALLET_TOPUP` permission who clicks such a link requests a top-up.
-- **Scripts from a CDN run with your users' sessions.** The example loads htmx and Mustache from unpkg without an `integrity` attribute. If the CDN or the package were compromised, the replaced script would run on your origin. It can't read the `httpOnly` cookie, but it can send any request the user is allowed to. Copy both files into `static/ui/` and serve them yourself, or at least pin them with `integrity` and `crossorigin`.
+- **Keep state changes off `GET`.** The access-token cookie is `SameSite=Lax`. Browsers don't send it on cross-site `POST`, `PUT` or `DELETE` requests, and a cross-site page can't send a JSON body without a CORS preflight. Writes through the API are therefore safe from cross-site request forgery. A cross-site link, however, is a top-level `GET` navigation, and Lax cookies go with it. Any `GET` endpoint that changes data can be triggered by a link on another site. That's why the example's wallet page sends the top-up as `POST /api/wallets/topup` with a JSON body, through the same `data-json-body` form as in [step 4](#step-4-send-json).
+- **Scripts from a CDN run with your users' sessions.** A replaced script would run on your origin. It can't read the `httpOnly` cookie, but it can send any request the user is allowed to. The `integrity` hashes from [step 1](#step-1-a-page) stop that: the browser refuses a file that changed. They don't stop the CDN from seeing your users' IP addresses, or an outage there from breaking the UI. To avoid both, copy the two files into `static/ui/` and serve them yourself.
 - **A strict Content Security Policy breaks this UI.** `hx-on::*` attributes are evaluated by htmx with the equivalent of `eval`, and the pages use inline scripts and `onclick` handlers. That needs `'unsafe-inline'` and `'unsafe-eval'`. To run under a strict policy, move the inline code into `app.js` and replace `hx-on` with event listeners there.
 - **The pages are public, the data isn't.** Static files are served without authentication, so anyone can read the HTML and the templates. That's fine, as long as no secret ends up in a static file. Data only comes from API calls, which check authentication and permissions on every request.
 
