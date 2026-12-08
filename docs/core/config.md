@@ -25,6 +25,8 @@ What it deliberately does not do: hot reload (config is read once at startup), r
 | 3 | `application-{profile}.yaml` | `application-docker.yaml` |
 | 4 — lowest | `application.yaml` | committed defaults |
 
+Each YAML file is looked up twice: in the working directory and on the classpath. The working-directory copy wins. That lets you mount an `application-prod.yaml` next to the jar without rebuilding the image, and it overrides the copy packaged inside the jar.
+
 All file sources are optional. A missing file contributes nothing; a value absent from every source falls back to the data-class default:
 
 ```kotlin
@@ -73,7 +75,7 @@ val props: KtorProps // injected
 props.deployment.port   // 8080
 ```
 
-`profiles` selects which `application-{profile}.yaml` files participate (see below); `configureKtorServer` resolves and passes it for you. Pass `emptyList()` yourself when you want only `application.yaml` and the non-file sources. The second parameter, `includeSystemProperties`, defaults to `true` — tests that must stay immune to stray JVM flags pass `false`.
+`profiles` is a `List<String>` that selects which `application-{profile}.yaml` files participate (see below). `configureKtorServer` resolves it and passes it to your lambda, so you hand it straight to `loadConfig`. Pass `emptyList()` yourself when you want only `application.yaml` and the non-file sources. The second parameter, `includeSystemProperties`, defaults to `true` — tests that must stay immune to stray JVM flags pass `false`.
 
 ## Recommended usage: the ConfigMap pattern
 
@@ -125,13 +127,23 @@ See the [Gradle Plugin](/gradle-plugin/) documentation.
 
 ## Profiles
 
-Profiles select which `application-{profile}.yaml` files participate in the merge. They are resolved in this order:
+Profiles select which `application-{profile}.yaml` files participate in the merge. `configureKtorServer` resolves them before anything else, from the first of these sources that is set:
 
-1. the `app.profiles` key in Ktor's own configuration — so, `application.yaml`,
+1. the `app.profiles` key in Ktor's own configuration, so `application.yaml` or a test's `MapApplicationConfig`,
 2. the `APP_PROFILES` environment variable,
 3. the default: `local`.
 
-The value is a comma-separated list — `local,docker` loads both files. When several profiles define the same key, the last profile in the list wins.
+Only the first source that is set counts; the sources aren't merged. **An `app.profiles` key in the committed `application.yaml` therefore silences `APP_PROFILES` everywhere.** The `APP_PROFILES: docker` line in docker-compose is then ignored without a warning. Keep `app.profiles` out of committed YAML and use it only in tests.
+
+The value is a comma-separated list: `local,docker` loads both files. Each entry is trimmed and empty entries are dropped, so `APP_PROFILES="docker, eu,"` resolves to `[docker, eu]`. When several profiles define the same key, the last profile in the list wins.
+
+The resolved list is logged at startup:
+
+```
+INFO  Application - Loading application configuration with profiles: [docker, eu]
+```
+
+Check this line first when a value isn't what you expected. An `APP_PROFILES` variable that is set but empty resolves to no profiles at all, not to `local`, so only `application.yaml` is loaded.
 
 A typical split, taken from the example application:
 
