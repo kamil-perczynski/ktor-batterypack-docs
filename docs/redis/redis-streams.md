@@ -220,7 +220,7 @@ The guarantees are simple to state and important to internalize:
 
 **Failing handling: acknowledged too.** When your listener throws, the exception is logged and recorded in metrics with the exception class as a tag. The message is acknowledged all the same. A failing handler doesn't block the stream, and the event is *not* retried. If you need retries, build them into the handler: catch, schedule, or re-publish to a retry stream. The toolkit refuses to guess here, because a poison message looping forever is worse than one lost event.
 
-**Crash mid-handling: redelivered.** If the process dies before the acknowledgement, the message stays pending under the dead consumer's name. After sixty seconds of idle time, it becomes eligible for [XAUTOCLAIM](https://redis.io/docs/latest/commands/xautoclaim/). The next reclaim pass, every thirty seconds, reassigns it to a live consumer. Expect a crashed message to be picked up again within 60 to 90 seconds.
+**Crash mid-handling: redelivered.** If the process dies before the acknowledgement, the message stays pending under the dead consumer's name. After sixty seconds of idle time, it becomes eligible for [XAUTOCLAIM](https://redis.io/docs/latest/commands/xautoclaim/). The next reclaim pass, every thirty seconds, reassigns it to a live consumer, together with every other message the crash left behind. Expect crashed messages to be picked up again within 60 to 90 seconds, plus the time your handlers need to work through them.
 
 So: at-least-once across crashes, effectively at-most-once across handler exceptions. Handlers should be idempotent anyway, because a reclaim race can still deliver a message twice. But don't rely on the redelivery path for retries.
 
@@ -262,7 +262,7 @@ redis:
 | `fetcher.fetchingCount` | `100` | maximum messages fetched per batch |
 | `fetcher.autoclaimIntervalMs` | `30000` (30 seconds) | pause between reclaim passes |
 | `fetcher.autoclaimMinIdleMs` | `60000` (60 seconds) | idle time before a pending message can be reclaimed |
-| `fetcher.autoclaimCount` | `10` | maximum messages reclaimed per pass and stream |
+| `fetcher.autoclaimCount` | `10` | maximum messages per `XAUTOCLAIM` call; a pass repeats the call until it has reclaimed every eligible message |
 | `fetcher.lagCheckIntervalMs` | `30000` (30 seconds) | how often consumer info is sampled for [lag gauges](/redis/redis-streams-monitoring) |
 | `publisher.retentionMs` | `7200000` (2 hours) | how long published messages survive in the stream |
 

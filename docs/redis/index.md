@@ -121,7 +121,27 @@ lettuce_command_completion_seconds_count{command="XREADGROUP",remote="localhost/
 
 The module registers a `redis` readiness check. For every probe, it opens a new connection and sends `PING`. A `PONG` reports `UP`, anything else `DOWN`. See [Health](/core/health). The check answers exactly one question: can this instance reach Redis. It doesn't check streams, consumer groups or lag.
 
-When Redis is unreachable, opening the connection throws instead of returning `DOWN`. The exception propagates out of the readiness endpoint, and the probe receives a `500` problem detail instead of a `503` with the list of checks. The orchestrator still takes the instance out of rotation, because both are failures. But the response doesn't show which check failed, and every probe logs an `Unhandled exception` at ERROR. Look for `RedisConnectionException` in the log when the readiness probe fails.
+When Redis is unreachable, the check reports `DOWN` and the readiness endpoint answers `503`, with `redis` named in the list of checks:
+
+```bash
+curl -i http://localhost:8080/actuator/health/readiness
+```
+
+```text
+HTTP/1.1 503 Service Unavailable
+
+{"status":"DOWN","checks":{"diskSpace":"UP","redis":"DOWN"}}
+```
+
+The reason is logged at WARN on every failed probe, without a stack trace:
+
+```
+WARN  RedisReadinessCheck - Redis readiness check failed: Unable to connect to localhost/<unresolved>:6379
+```
+
+A refused connection fails at once. A host that doesn't answer at all, such as one behind a firewall that drops packets, holds the probe until the connection attempt times out, after about 10 seconds. That's longer than the default probe timeout of a Kubernetes probe (1 second), so the probe fails by timeout before the check reports anything. The result is the same: the instance leaves rotation.
+
+Up to 0.0.14-alpha, the check threw instead of returning `DOWN`, so the probe received a `500` problem detail without the list of checks, and every probe logged the stack trace at ERROR.
 
 ## Direct Lettuce access
 
