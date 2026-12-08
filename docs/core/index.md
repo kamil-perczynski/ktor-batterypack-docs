@@ -1,11 +1,11 @@
 # Core
 
-`ktor-batterypack-core` is the module every Batterypack application starts from. One function — `configureKtorServer` — boots the server: it resolves configuration profiles, starts the Koin container, installs global exception handling and Jackson content negotiation, and discovers your route controllers.
+`ktor-batterypack-core` is the module every Batterypack application starts from. One function — `configureKtorServer` — boots the server: it resolves configuration profiles, starts the Koin container, and installs core's built-in Ktor plugins: global exception handling, Jackson content negotiation, and the routes of every controller.
 
 It makes the repetitive parts of a Ktor backend someone else's problem:
 
 - **one composition root** — `configureKtorServer` wires container, plugins, and routes in a single call,
-- **bean registration is the wiring** — implement `KtorController` or `ReadinessCheck`, annotate with `@Singleton`, and the framework reacts; there is no registration list to maintain,
+- **bean registration is the wiring** — implement `KtorController`, `KtorPlugin` or `ReadinessCheck`, annotate with `@Singleton`, and the framework reacts; there is no registration list to maintain,
 - **typed configuration** — `loadConfig<T>` binds YAML, environment variables, and system properties into data classes,
 - **uniform errors** — every failure, from a rejected request body to an unhandled `Throwable`, leaves the server as an RFC 7807 `ProblemDetail`,
 - **Kubernetes probes for free** — liveness and readiness endpoints are mounted before you write a single route.
@@ -54,7 +54,7 @@ fun Application.configureServer() {
 
 The Gradle setup — version catalog, Koin compiler plugin, `application.yaml` — is covered in [Get Started](/introduction/get-started); this page assumes it.
 
-That single call installs, in order: the Koin container, `StatusPages` with a global `KtorExceptionHandler`, `ContentNegotiation` with the shared Jackson `JsonMapper` (Kotlin module included, dates written as ISO-8601 strings rather than timestamps), and routing built from every `KtorController` bean in the container. You do not install any of these yourself — you only touch them to add more.
+That single call installs the Koin container and then core's three built-in [Ktor plugins](/core/ktor-plugins): `StatusPages` configured by every `KtorExceptionHandler` bean (core's own `DefaultKtorExceptionHandler` among them), `ContentNegotiation` with the shared Jackson `JsonMapper` (Kotlin module included, dates written as ISO-8601 strings rather than timestamps), and routing built from every `KtorController` bean in the container. You don't install any of these yourself. You extend them by adding beans: a controller, an exception handler, or a `KtorPlugin` of your own.
 
 The result is immediately observable. With nothing but the two declarations above, the server already answers:
 
@@ -81,28 +81,33 @@ Each capability has its own page:
 | [Dependency Injection](/core/dependency-injection) | Koin with annotations, the composition root, and the extension-point idea |
 | [OpenAPI Generator](/core/openapi-generator) | the recommended pipeline for request and response DTOs and their validators |
 | [Controllers](/core/controllers) | `KtorController` — implement, annotate, and routes are mounted at startup |
-| [Exception Handling](/core/exceptions) | seven pre-configured handlers, all producing RFC 7807 `ProblemDetail` |
-| [Lifecycle](/core/lifecycle) | `InitCallback` at startup, `AutoCloseable` at shutdown — no manual wiring |
+| [Ktor Plugins](/core/ktor-plugins) | `KtorPlugin` — install Ktor server plugins from beans; how the built-ins are installed |
+| [Exception Handling](/core/exceptions) | eight built-in mappings producing RFC 7807 `ProblemDetail`, extensible with `KtorExceptionHandler` beans |
+| [Lifecycle](/core/lifecycle) | `BootstrapCallback` and `InitCallback` at startup, `AutoCloseable` at shutdown — no manual wiring |
 | [Request Binding](/core/request-binding) | `JsonBinder` and `QsBinder` — validate incoming data, then bind it to typed DTOs |
 | [Multipart Uploads](/core/multipart) | `MultipartParser` with content-type and size limits |
-| [HTTP Client](/core/http-client) | `KtorHttpClientFactory` — timeouts, logging, and Micrometer metrics pre-installed |
+| [HTTP Client](/core/http-client) | `KtorHttpClientFactory` — JSON, timeouts and logging pre-installed, extensible with `KtorHttpClientPlugin` beans |
 | [Health](/core/health) | liveness and readiness endpoints under `/actuator/health` |
 
 ## The extension points
 
-The idea the whole pack runs on: *registering a bean is the wiring*. Core defines five small interfaces — implement one, make the class a Koin bean, and the framework reacts. No registration list, no configuration file, no `when` statement dispatching on type.
+The idea the whole pack runs on: *registering a bean is the wiring*. Core defines a handful of small interfaces — implement one, make the class a Koin bean, and the framework reacts. No registration list, no configuration file, no `when` statement dispatching on type.
 
 | Interface | What registering a bean gets you |
 |-----------|----------------------------------|
 | `KtorController` | its `register(Routing)` is invoked at startup; the routes are mounted |
+| `KtorPlugin` | its `register(Application)` is invoked at startup; the Ktor plugins it installs apply to every call |
+| `KtorExceptionHandler` | its exception mappings are added to `StatusPages` |
 | `ReadinessCheck` | its `check()` is aggregated into `/actuator/health/readiness` |
-| `InitCallback` | its `onInit()` runs once, after the container has started |
+| `BootstrapCallback` | its `onBootstrap()` runs once, while the application is being set up |
+| `InitCallback` | its `onInit()` runs once, after the application is set up |
 | `AutoCloseable` | its `close()` runs on shutdown |
-| `LifecycleListener` | notified of application start and stop |
+
+Core uses the same interfaces for its own features: the built-in plugins are `KtorPlugin` beans, and they are installed by a `BootstrapCallback`.
 
 The consequences matter more than the list:
 
-- A failing `InitCallback` aborts startup with an `IllegalStateException` — a half-initialized application never takes traffic.
+- A failing `BootstrapCallback` or `InitCallback` aborts startup — a half-initialized application never takes traffic.
 - A failing `close()` is logged and skipped, and shutdown always proceeds — one badly-behaved resource cannot leak the rest.
 - Any `ReadinessCheck` reporting `DOWN` flips the readiness endpoint to `503`. The orchestrator stops routing traffic but the process keeps running; only a failing *liveness* probe gets it restarted.
 
@@ -112,13 +117,13 @@ All beans are singletons — if you need per-request state, keep it in `call.att
 
 The bootstrap sequence, in the order the framework executes it:
 
-1. **Profiles are resolved** — `app.profiles` from Ktor's own config, then the `APP_PROFILES` environment variable, falling back to `local`. Multiple profiles are comma-separated.
-2. **The Koin container boots** — your lambda runs here, typically loading the typed configuration once.
-3. **Init callbacks run** — `KoinLifecycleListener` invokes every `InitCallback` bean (the optional startup banner among them). The first failure aborts startup.
-4. **Plugins install** — `StatusPages` with the global exception handler, then `ContentNegotiation` with the shared `JsonMapper`.
-5. **Controllers register** — every `KtorController` bean's `register` is invoked, each logged by name, and the server starts accepting requests.
+1. **Profiles are resolved** — `app.profiles` from Ktor's own config, then the `APP_PROFILES` environment variable, falling back to `local`. Multiple profiles are comma-separated, and the result is passed to your lambda as a `List<String>`.
+2. **Your lambda runs** — it loads the typed configuration and your modules into Koin.
+3. **Bootstrap callbacks run** — `KoinLifecycleListener` invokes every `BootstrapCallback` bean. One of them installs every `KtorPlugin`: `StatusPages`, `ContentNegotiation`, and the routes of every `KtorController`, each controller logged by name. The optional startup banner and schema migrations run here too.
+4. **Init callbacks run** — Koin starts, and the listener invokes every `InitCallback` bean.
+5. **The server starts accepting requests.**
 
-Shutdown is the mirror image: on stop-preparing, the listener closes every `AutoCloseable` bean, logging and continuing past failures.
+A failure in step 3 or 4 aborts startup before step 5. Shutdown is the mirror image: on stop-preparing, the listener closes every `AutoCloseable` bean, logging and continuing past failures. [Lifecycle](/core/lifecycle) has the full sequence.
 
 Active profiles default to `local`. The default exists so the application picks up `application-local.yaml` — typically gitignored — before you configure anything else.
 
@@ -131,6 +136,14 @@ Core alone is a complete HTTP service: routing, JSON, uniform errors, health pro
 - [Metrics](/observability/metrics) — Micrometer registry and Prometheus endpoints
 - [Validation](/validation/validation) — declarative request validation with KSP code generation
 
-One coupling worth knowing in advance: [`KtorHttpClientFactory`](/core/http-client) requires a `MeterRegistry` bean, which `ktor-batterypack-metrics` provides. Without a metrics module in the container, the factory cannot be created.
+Batteries plug into core's extension points rather than into each other. [`KtorHttpClientFactory`](/core/http-client), for example, works without metrics; add `ktor-batterypack-metrics` and its `KtorHttpClientPlugin` times every outgoing request.
 
 For a complete working project wired with all of the above, see the [Example Application](/example/).
+
+## Security notes
+
+Each page has its own security notes. Three concerns cut across core:
+
+- **The actuator endpoints are public.** Health probes and, with the metrics battery, `/actuator/prometheus` are mounted without authentication. Serve them on an internal network only, or block them at the ingress.
+- **Unexpected errors echo their message.** The `Throwable` fallback copies the exception message into the response's `detail`. See [Exception Handling](/core/exceptions#security-notes).
+- **A scanned class is a mounted class.** Any annotated controller or plugin under your `@ComponentScan` package is installed automatically, including one you forgot about. See [Dependency Injection](/core/dependency-injection#security-notes).
