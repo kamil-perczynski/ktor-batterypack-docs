@@ -1,25 +1,25 @@
 # Redis Streams
 
-The streams toolkit turns Redis into a lightweight event backbone: publish JSON events from anywhere in your code, consume them with declarative listeners, and get consumer groups, crash recovery, and lag metrics without operating a broker.
+The streams toolkit turns Redis into a lightweight event backbone. You publish JSON events from anywhere in your code and consume them with listener beans. Consumer groups, crash recovery and lag metrics come built in, without operating a broker.
 
-It makes sense inside one application — decoupling domains, triggering side effects — and between a handful of services. It is not Kafka: messages are retained for two hours by default, there is exactly one Redis instance in the data path, and handler failures are never retried. When you need a durable, replayable, high-volume event log, use a real broker. For everything short of that, this is dramatically less machinery.
+It makes these things easy:
 
-The toolkit is built on [Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/) and consumes them through consumer groups. You don't need to know the Redis commands to use it — but the [internals page](/redis/redis-streams-internals) maps every feature onto its command, which helps when debugging.
+- **publishing in one call**: `RedisStreamPublisher` serializes the payload with the shared `JsonMapper` and trims old messages as it goes,
+- **consuming with a bean**: implement `RedisStreamListener`, name a stream, and messages arrive in `onMessage`,
+- **scaling out**: instances of the same application share a consumer group, so Redis splits the messages between them,
+- **surviving crashes**: messages a dead instance didn't finish are reclaimed and handled by a live one.
 
-## What it provides
+It makes sense inside one application, for decoupling domains or triggering side effects, and between a handful of services. It isn't Kafka: messages are retained for two hours by default, there's exactly one Redis instance in the data path, and handler failures are never retried. When you need a durable, replayable, high-volume event log, use a real broker. For everything short of that, this needs far less machinery.
 
-- `RedisStreamPublisher` — one-liner publishing with headers and automatic retention trimming.
-- `RedisStreamListener` — a declarative consumer: name a stream, handle messages.
-- `RedisStreamFetcher` — a lifecycle-managed consumer group with crash recovery ([XAUTOCLAIM](https://redis.io/docs/latest/commands/xautoclaim/)) and dead-consumer cleanup.
-- Stream metrics — handler duration, reclaimed messages, per-consumer lag. See [Stream Monitoring](/redis/redis-streams-monitoring).
+The toolkit is built on [Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/) and consumes them through consumer groups. You don't need to know the Redis commands to use it, but the [internals page](/redis/redis-streams-internals) maps every feature onto its command, which helps when debugging.
 
-What it deliberately does not do: retries on handler failure (messages are acknowledged even when the handler throws — see [delivery guarantees](#delivery-guarantees)), typed payloads (you get a JSON `String` and deserialize it yourself), and message versioning.
+What it deliberately doesn't do: retry a failing handler (messages are acknowledged even when the handler throws, see [Delivery guarantees](#delivery-guarantees)), typed payloads (you get a JSON `String` and deserialize it yourself), or message versioning.
 
 ## Setup
 
-Add the streams module to your Koin application:
+The toolkit ships in `ktor-batterypack-redis` (see [Redis](/redis/#dependency)). List the streams module instead of the plain Redis module:
 
-```kotlin{7}
+```kotlin{5}
 @KoinApplication(
     modules = [
         KtorBatterypackCoreModule::class,
@@ -31,21 +31,36 @@ Add the streams module to your Koin application:
 object MyApp
 ```
 
-`KtorBatterypackRedisStreamsModule` includes the base `KtorBatterypackRedisModule`, so one entry wires the client and the streams. Your own module still provides `RedisProps` — see [Redis](/redis/) for that wiring.
+`KtorBatterypackRedisStreamsModule` lives in `io.github.ktor_batterypack.redis_stream` and includes `KtorBatterypackRedisModule`, so one entry wires the client and the streams. Your own module still provides `RedisProps`.
 
-On boot, the fetcher creates a consumer group for every stream your listeners declare, and starts consuming. Nothing else to wire: any `RedisStreamListener` bean is discovered, registered, and driven automatically.
+Every class on this page is in the `io.github.ktor_batterypack.redis_stream` package. Before 0.0.14-alpha, they were in `io.github.ktor_batterypack.redis`, so imports from that package no longer compile after an upgrade.
+
+Then give your application its own consumer group:
+
+```yaml
+redis:
+  streams:
+    fetcher:
+      consumerGroup: billing
+```
+
+The default group is called `default`. Every application that doesn't set one shares it, and applications sharing a group split the messages between them instead of each receiving all of them. See [Consumer groups](#consumer-groups) for why that matters.
 
 ## The simplest working usage
 
-An event, a listener, and a publish call. That is the whole API.
+An event, a listener and a publish call. That's the whole API.
 
 ```kotlin
+import io.github.ktor_batterypack.redis_stream.RedisStreamListener
+import io.github.ktor_batterypack.redis_stream.RedisStreamListenerConfig
+import io.github.ktor_batterypack.redis_stream.RedisStreamPublisher
+
 data class JobFinished(val jobId: String)
 
 @Singleton
 class JobEventsListener : RedisStreamListener {
 
-    override fun stream(): String = "job_events"
+    override fun config() = RedisStreamListenerConfig(streamId = "job_events")
 
     override suspend fun onMessage(payload: String, headers: Map<String, String>) {
         log.info("received: {}", payload)
@@ -61,17 +76,23 @@ class JobEventPublisher(private val publisher: RedisStreamPublisher) {
 }
 ```
 
-Call `publish` from wherever the event occurs — a controller, a service, a scheduled job. With Redis running locally (`docker run -p 6379:6379 redis:8-alpine`) and the app started, a publish produces this log line within milliseconds:
+Call `publish` from wherever the event occurs: a controller, a service, a scheduled job. With Redis running locally (`docker run -p 6379:6379 redis:8-alpine`) and the app started, a publish produces this log line within milliseconds:
 
 ```
 INFO  JobEventsListener - received: {"jobId":"42"}
 ```
 
-Messages flow: publish serializes the payload to JSON, `XADD`s it to the stream; the fetcher's `XREADGROUP` picks it up, dispatches to the listener registered for that stream name, and acknowledges it. The next section shows the shape this grows into.
+Here's the path a message takes. `publish` serializes the payload to JSON and `XADD`s it to the stream. The consumer's `XREADGROUP` picks it up and hands it to the listener registered for that stream. The message is acknowledged when the listener returns.
+
+At startup, the toolkit creates the consumer group for every stream your listeners declare and logs what it registered:
+
+```
+INFO  RedisStreamFetcher - Registering 1 redis stream listener(s) in group: billing, streams: [job_events]
+```
 
 ## The recommended usage
 
-The example application wraps the raw publisher in a typed per-domain publisher, keeps the stream name in a constant, and deserializes in the listener:
+The example application wraps the raw publisher in a typed publisher per domain, keeps the stream name in a constant, and deserializes in the listener:
 
 ```kotlin
 const val WALLET_EVENTS_TOPIC = "wallet_events"
@@ -94,7 +115,7 @@ class WalletEventsListener(
     private val walletService: WalletService,
 ) : RedisStreamListener {
 
-    override fun stream(): String = WALLET_EVENTS_TOPIC
+    override fun config() = RedisStreamListenerConfig(streamId = WALLET_EVENTS_TOPIC)
 
     override suspend fun onMessage(payload: String, headers: Map<String, String>) {
         val event = jsonMapper.readValue(payload, WalletEvent::class.java)
@@ -112,15 +133,17 @@ class WalletEventsListener(
 
 Three habits worth copying:
 
-- **The stream name is a constant** shared by publisher and listener. A typo in a raw string is a silent no-op: the publisher writes to one stream, a listener waits on another, nothing connects.
+- **The stream name is a constant** shared by publisher and listener. A typo in a raw string is a silent no-op: the publisher writes to one stream, a listener waits on another, and nothing connects.
 - **Publishers are typed façades.** The rest of the code publishes domain events, never strings.
-- **Headers carry correlation, not data.** Everything the handler needs to act on lives in the payload; headers are metadata like `X-Correlation-Id`.
+- **Headers carry correlation, not data.** Everything the handler needs to act on lives in the payload. Headers are metadata, like `X-Correlation-Id`.
 
-The full example — user, plant, and wallet events — is in the [example application](https://github.com/kamil-perczynski/ktor-batterypack/tree/main/ktor-batterypack-example/src/main/kotlin/domain).
+The full example, with user, plant and wallet events, is in the [example application](https://github.com/kamil-perczynski/ktor-batterypack/tree/main/ktor-batterypack-example/src/main/kotlin/domain).
 
-## The wire format
+## Publishing
 
-Each message is a flat field map written with [XADD](https://redis.io/docs/latest/commands/xadd/). The serialized payload lands under the reserved `_p` key; every header becomes an additional string field:
+### The wire format
+
+Each message is a flat field map written with [XADD](https://redis.io/docs/latest/commands/xadd/). The serialized payload lands under the reserved `_p` key, and every header becomes an additional string field:
 
 ```
 127.0.0.1:6379> XRANGE wallet_events - +
@@ -131,37 +154,63 @@ Each message is a flat field map written with [XADD](https://redis.io/docs/lates
       4) "42"
 ```
 
-Reading the stream back with `redis-cli` shows exactly what your listeners receive. There is no envelope, no timestamp field, no sender identity — the event ID (a Redis millisecond timestamp) is the only metadata Redis adds.
+Reading the stream back with `redis-cli` shows exactly what your listeners receive. There's no envelope, no timestamp field and no sender identity. The message ID, a Redis millisecond timestamp, is the only metadata Redis adds.
 
-Every publish also trims the stream: messages older than the retention window are removed with approximate `MINID` trimming. Retention is 7,200,000 ms — two hours — by default, configurable via `redis.publisher.retentionMs`, and overridable per publish:
+### Retention
+
+Every publish also trims the stream: messages older than the retention window are removed with approximate `MINID` trimming. Retention is 7,200,000 ms by default, which is two hours. Change it with `redis.streams.publisher.retentionMs`, or override it per publish:
 
 ```kotlin
 publisher.publish(
     stream = "wallet_events",
     payload = event,
-    retentionDuration = 24.hours, // audit-grade events survive a day
+    retentionDuration = 24.hours,  // audit-grade events survive a day
 )
 ```
 
-Consequence: a stream is a transport here, not a log. Once a message is trimmed, it is gone — if you need an audit trail, write it to your database when you handle the event.
+Trimming happens only when someone publishes. A stream nobody writes to keeps its last messages indefinitely.
 
-## Consumer groups and scaling
+A stream is a transport here, not a log. Once a message is trimmed, it's gone. If you need an audit trail, write it to your database when you handle the event.
 
-All listeners of an application join a single [consumer group](https://redis.io/docs/latest/develop/data-types/streams/#consumer-groups), `florin` by default. Each app instance registers as its own consumer inside that group — the name is `Main-` plus a hex timestamp, e.g. `Main-19a4f0c1b2`. Redis hands each message to exactly one consumer in the group, so three app instances give you three-way load balancing with zero configuration.
+### Publishing doesn't wait for Redis
 
-Two rules follow from this model, and both surprise people:
+`publish` is a plain function, not a `suspend` one, and it returns as soon as the command is handed to Lettuce. It doesn't wait for Redis to confirm the `XADD`, and a failed write isn't reported to the caller.
 
-**One listener per stream name.** Listeners are indexed by their `stream()` value; registering a second listener for the same stream silently replaces the first. If two domains need the same events, either give each domain its own consumer group (below), or use one listener that fans out internally.
+While Redis is unreachable, Lettuce keeps queued commands in memory and sends them after reconnecting. Messages published during a short outage are therefore delayed, not lost. If the process dies before Redis is back, the queued messages are lost with it. When an event must not be lost, write it to your database in the same transaction as the change that caused it, and publish from there.
 
-**Sharing the default group across applications load-balances between them.** Two different apps that listen to the same stream with group `florin` each receive only *some* of the messages — Redis splits them across all consumers of the group. When each application needs *every* message, give each a distinct group:
+## Consumer groups
 
-```yaml
-redis:
-  fetcher:
-    consumerGroup: billing # every app that needs all events sets its own
+Every listener belongs to a [consumer group](https://redis.io/docs/latest/develop/data-types/streams/#consumer-groups). Redis delivers each message of a stream once per group, to one consumer in that group. Two rules follow:
+
+- **Instances of the same application share a group**, so three instances split the messages three ways. That's load balancing, with no configuration.
+- **Different applications need different groups.** Two applications in the same group also split the messages, so each one sees only part of the stream. That's why every application should set `redis.streams.fetcher.consumerGroup`, instead of relying on `default`.
+
+Each instance joins the group as its own consumer, named after the group plus a random suffix, such as `billing-3f9c2a1e`. The name is new on every start. On startup, the instance removes consumers from earlier runs that have no pending messages and have been idle for longer than `autoclaimMinIdleMs`. Consumers that still hold pending messages stay until their messages are [reclaimed](#delivery-guarantees).
+
+New groups start at offset `0`, not at the end of the stream. The first boot of a new group processes the entire retained backlog, up to two hours of events. Events published while nobody was consuming are waiting when the consumer first starts. Later boots find the group already there and continue where it left off. If the group disappears while the application runs, for example after a `FLUSHALL`, the consumer recreates it at offset `0` and logs `Consumer group ... is missing, recreating it`.
+
+### A listener in its own group
+
+A listener can choose its group in its config, overriding the application default:
+
+```kotlin
+override fun config() = RedisStreamListenerConfig(
+    streamId = WALLET_EVENTS_TOPIC,
+    consumerGroup = "wallet-audit",
+)
 ```
 
-One more default to know: consumer groups are created at offset `0`, not at the tail. The first boot of a new group processes the entire retained backlog — up to two hours of events. If you publish while nobody is consuming, those events are waiting when the consumer first starts. Subsequent boots find the group already present and continue where it left off.
+That solves two problems. Two listeners in the same application can each receive *every* message of the same stream, as long as they're in different groups. And a slow listener in its own group no longer holds up the others (see [Ordering](#ordering)).
+
+Each group costs resources. The toolkit runs one consumer per group and instance, and each consumer has three background loops (fetching, reclaiming, lag monitoring), each with its own Redis connection. An application with two groups holds six stream connections per instance, plus the shared one.
+
+**Within one group, there's one listener per stream.** A second listener for the same stream in the same group replaces the first one, and only a warning is logged:
+
+```
+WARN  RedisStreamFetcher - 2 redis stream listener(s) map to 1 stream(s); a later listener silently replaces an earlier one registered for the same stream
+```
+
+Which listener wins isn't defined. If you see this warning, either move one listener to its own group or merge both into one listener.
 
 ## Delivery guarantees
 
@@ -169,55 +218,67 @@ The guarantees are simple to state and important to internalize:
 
 **Successful handling: acknowledged.** The message is [XACK](https://redis.io/docs/latest/commands/xack/)ed after your listener returns.
 
-**Failing handling: acknowledged too.** When your listener throws, the exception is logged and recorded in metrics with the exception class as a tag — and the message is acknowledged all the same. A failing handler does not block the stream, and the event is *not* retried. If you need retries, build them into the handler (catch, schedule, or re-publish to a retry stream). The toolkit refuses to guess here: a poison message looping forever is worse than one lost event.
+**Failing handling: acknowledged too.** When your listener throws, the exception is logged and recorded in metrics with the exception class as a tag. The message is acknowledged all the same. A failing handler doesn't block the stream, and the event is *not* retried. If you need retries, build them into the handler: catch, schedule, or re-publish to a retry stream. The toolkit refuses to guess here, because a poison message looping forever is worse than one lost event.
 
-**Crash mid-handling: redelivered.** If the process dies before the acknowledgement, the message stays pending under the dead consumer's name. After sixty seconds of idle time it becomes eligible for [XAUTOCLAIM](https://redis.io/docs/latest/commands/xautoclaim/), and the next autoclaim pass — every thirty seconds — reassigns it to a live consumer. Expect a crashed message to resume within 60–90 seconds.
+**Crash mid-handling: redelivered.** If the process dies before the acknowledgement, the message stays pending under the dead consumer's name. After sixty seconds of idle time, it becomes eligible for [XAUTOCLAIM](https://redis.io/docs/latest/commands/xautoclaim/). The next reclaim pass, every thirty seconds, reassigns it to a live consumer. Expect a crashed message to be picked up again within 60 to 90 seconds.
 
-So: at-least-once across crashes, effectively at-most-once across handler exceptions. Handlers should be idempotent anyway — a claim race can still deliver a message twice — but the retry path is not a feature you can lean on.
+So: at-least-once across crashes, effectively at-most-once across handler exceptions. Handlers should be idempotent anyway, because a reclaim race can still deliver a message twice. But don't rely on the redelivery path for retries.
 
-**Ordering: per stream.** Messages of one stream are handled sequentially, in publication order. Messages from different streams are handled in parallel. A slow listener on `wallet_events` delays `wallet_events`, not `user_events` — see [internals](/redis/redis-streams-internals#message-processing).
+**Redis outages: the consumer reconnects.** When the connection drops, each background loop reconnects on its own, waiting 100 ms after the first failure and doubling the wait up to 10 seconds. Messages published in the meantime wait in the stream and are handled after the reconnect.
+
+### Ordering
+
+Within one instance, messages of one stream are handled one after another, in publication order. Messages of different streams in the same batch are handled in parallel.
+
+Two limits follow from how batches work:
+
+- **Ordering holds per instance, not per application.** With three instances, Redis splits a stream's messages between them, and they're handled concurrently. If order matters across instances, put an ordering key in the payload and handle out-of-order messages in the listener.
+- **A slow listener delays the next batch for its whole group.** A consumer fetches the next batch only after every message of the current batch is handled. A listener that takes 10 seconds on `wallet_events` holds back `user_events` in the same group for those 10 seconds too. Put a slow listener in [its own group](#a-listener-in-its-own-group).
 
 ## Configuration
+
+All stream settings live under `redis.streams`:
 
 ```yaml
 redis:
   url: redis://localhost:6379
-  fetcher:
-    consumerGroup: florin
-    consumerPrefix: Main-
-    fetchingTimeout: 5000
-    fetchingCount: 100
-    autoclaimIntervalMs: 30000
-    autoclaimMinIdleMs: 60000
-    autoclaimCount: 10
-    lagCheckIntervalMs: 30000
-  publisher:
-    retentionMs: 7200000
+  streams:
+    fetcher:
+      consumerGroup: billing
+      fetchingTimeout: 5000
+      fetchingCount: 100
+      autoclaimIntervalMs: 30000
+      autoclaimMinIdleMs: 60000
+      autoclaimCount: 10
+      lagCheckIntervalMs: 30000
+    publisher:
+      retentionMs: 7200000
 ```
 
-| Property | Default | Meaning |
-|----------|---------|---------|
-| `redis.fetcher.consumerGroup` | `florin` | the consumer group all listeners join |
-| `redis.fetcher.consumerPrefix` | `Main-` | consumer name prefix; the instance id is appended |
-| `redis.fetcher.fetchingTimeout` | `5000` ms (5 s) | how long a read blocks waiting for new messages; also the retry pause when Redis errors |
-| `redis.fetcher.fetchingCount` | `100` | max messages fetched per batch |
-| `redis.fetcher.autoclaimIntervalMs` | `30000` (30 s) | pause between autoclaim passes |
-| `redis.fetcher.autoclaimMinIdleMs` | `60000` (60 s) | idle time before a pending message can be reclaimed |
-| `redis.fetcher.autoclaimCount` | `10` | max messages reclaimed per pass |
-| `redis.fetcher.lagCheckIntervalMs` | `30000` (30 s) | how often consumer info is sampled for [lag gauges](/redis/redis-streams-monitoring) |
-| `redis.publisher.retentionMs` | `7200000` (2 h) | how long published messages survive in the stream |
+| Property (`redis.streams.`) | Default | Meaning |
+|-----------------------------|---------|---------|
+| `fetcher.consumerGroup` | `default` | the group for listeners that don't name one; set it per application |
+| `fetcher.fetchingTimeout` | `5000` (5 seconds) | how long a read blocks waiting for new messages; also the pause before retrying after a failed read |
+| `fetcher.fetchingCount` | `100` | maximum messages fetched per batch |
+| `fetcher.autoclaimIntervalMs` | `30000` (30 seconds) | pause between reclaim passes |
+| `fetcher.autoclaimMinIdleMs` | `60000` (60 seconds) | idle time before a pending message can be reclaimed |
+| `fetcher.autoclaimCount` | `10` | maximum messages reclaimed per pass and stream |
+| `fetcher.lagCheckIntervalMs` | `30000` (30 seconds) | how often consumer info is sampled for [lag gauges](/redis/redis-streams-monitoring) |
+| `publisher.retentionMs` | `7200000` (2 hours) | how long published messages survive in the stream |
 
-The defaults are tuned for a typical service. The two most likely to need changing are `consumerGroup` — the moment a second application consumes the same stream — and `retentionMs`, if consumers are allowed to be down for more than two hours.
+Before 0.0.14-alpha, these settings lived directly under `redis` (`redis.fetcher`, `redis.publisher`), and `consumerPrefix` existed. Old keys are ignored without an error, so a `redis.fetcher.consumerGroup` left over from an upgrade quietly puts the application in the `default` group. Move them under `redis.streams`.
+
+The two settings most likely to need changing are `consumerGroup`, which every application should set, and `retentionMs`, if consumers may be down for longer than two hours.
 
 ## Security notes
 
-- Streams carry no authentication: anyone with write access to your Redis can inject events into your streams. In production, Redis should listen only on an internal network, and you should treat payloads and headers as untrusted input — validate before acting on them ([Validation](/validation/validation)).
-- Payloads and headers sit in Redis unencrypted for the whole retention window. Keep secrets out of both.
-- Use `rediss://` for TLS — see the [Redis security notes](/redis/#security-notes).
+- **Streams carry no authentication.** Anyone with write access to your Redis can inject events into your streams. In production, Redis should listen only on an internal network, with an [ACL user](/redis/#security-notes) per application. Treat payloads and headers as untrusted input and validate them before acting on them ([Validation](/validation/validation)).
+- **Payloads sit in Redis unencrypted for the whole retention window.** Keep secrets and personal data you don't need out of payloads and headers.
+- **Use TLS outside a sealed network**, with `rediss://` or `ssl: true`. See the [Redis security notes](/redis/#security-notes).
 
 ## See also
 
-- [Stream Internals](/redis/redis-streams-internals) — the fetcher lifecycle, the three background loops, failure modes
+- [Stream Internals](/redis/redis-streams-internals) — the consumer lifecycle, the three background loops, failure modes
 - [Stream Monitoring](/redis/redis-streams-monitoring) — metrics, lag, alerting
 - [Redis Testing](/redis/redis-testing) — Testcontainers and test listener groups
 - [Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/) — the Redis data type this builds on

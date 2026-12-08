@@ -73,7 +73,7 @@ val collector = MsgCapturingRedisListener("user_events")
 // collector.payloads: List<CapturedMsg> in arrival order
 ```
 
-As a registered bean it lands in the default group — where it would [replace your real listener](/redis/redis-streams#consumer-groups-and-scaling) for the same stream name. When your app has a production listener on the stream under test, subclass and switch groups:
+As a registered bean it lands in the default group — where it would [replace your real listener](/redis/redis-streams#consumer-groups) for the same stream name. When your app has a production listener on the stream under test, subclass and switch groups:
 
 ```kotlin{4}
 @Singleton
