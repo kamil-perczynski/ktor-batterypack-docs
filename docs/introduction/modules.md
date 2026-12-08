@@ -47,8 +47,6 @@ The same jar has two opt-in additions. Each needs a library you add yourself, be
 
 Permission checks for routes. It reads the caller's id and groups from a verified JWT, maps groups to permissions in YAML, and answers a denied permission with a `403 Forbidden` problem detail. It doesn't authenticate anyone: verifying the token is the job of Ktor's authentication plugin, and the module works on the principal that plugin produced.
 
-The module isn't in the version catalog in 0.0.14-alpha. The manual shows how to add it by coordinates.
-
 [Authorization manual →](/security/authz)
 
 ## Redis

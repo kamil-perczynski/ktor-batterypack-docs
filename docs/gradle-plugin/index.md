@@ -36,18 +36,15 @@ Apply the plugin in your module's `build.gradle.kts`, via the [version catalog](
 ```kotlin
 plugins {
     alias(batterypackLibs.plugins.ktor.batterypack)
-    // or: id("ktor-batterypack-gradle-plugin") version "0.0.14-alpha"
+    // or: id("ktor-batterypack-gradle-plugin") version "0.0.15-alpha"
 }
 ```
-
-Both forms need a version catalog in the build: the plugin reads the Jackson version from it (see [`versionCatalog`](#versioncatalog)).
 
 That single line does all of the following:
 
 1. Applies KSP (`com.google.devtools.ksp`), so you don't need to apply it yourself. This is why the [Validation Codegen](/validation/validation-codegen) processor works without extra plugin declarations.
-2. Adds the plugin's own JAR plus Jackson 3 (`jackson-databind` and `jackson-dataformat-yaml`) to the `ksp` classpath, at the `jackson` version from your version catalog. They power the schema generator and never end up in your application.
-3. Registers the three tasks under the `ktor-batterypack` group (`./gradlew tasks --group ktor-batterypack` lists them).
-4. Makes `assemble` depend on `dockerDist`, so every `./gradlew build` also produces the Docker distribution. That costs little: `dockerDist` is a `Sync` task and skips files that are already current.
+2. Registers the three tasks under the `ktor-batterypack` group (`./gradlew tasks --group ktor-batterypack` lists them).
+3. Makes `assemble` depend on `dockerDist`, so every `./gradlew build` also produces the Docker distribution. That costs little: `dockerDist` is a `Sync` task and skips files that are already current.
 
 ## The `ktorBatterypack` block
 
@@ -72,34 +69,34 @@ Only override it when the defaults are wrong. A wrong main class compiles, build
 
 ### `configMetadataClass`
 
-Activates the [configuration schema](#configuration-schema) generation described below. Leave it unset and the KSP processor stays idle.
+Activates the [configuration schema](#configuration-schema) generation described below. Setting it adds the plugin's own JAR and Jackson 3 (`jackson-databind` and `jackson-dataformat-yaml`) to the `ksp` classpath. They power the schema generator and never end up in your application. Leave it unset, and the plugin adds nothing to `ksp` and doesn't look for a version catalog at all.
 
 ### `versionCatalog`
 
-The plugin puts Jackson on the `ksp` classpath, and takes Jackson's version from a version catalog: the one named `batterypackLibs` if your build has it, otherwise `libs`. The catalog must define a `jackson` version. The Batterypack catalog does, with 3.1.3 in 0.0.14-alpha, so builds that import it as `batterypackLibs`, as [Get Started](/introduction/get-started) does, need nothing else.
+Names the version catalog the plugin takes Jackson's version from when it adds the schema generator to `ksp`. It only matters together with `configMetadataClass`.
 
-`versionCatalog` is meant to name a different catalog:
+Left unset, the plugin looks in this order:
+
+1. a catalog named `batterypackLibs`,
+2. a catalog named `libs`,
+3. no catalog: the Jackson version the plugin itself was built with, 3.1.3 in 0.0.15-alpha.
+
+If the catalog it finds has no `jackson` version, the plugin uses the version from step 3 as well. The Batterypack catalog defines it, so builds that import it as `batterypackLibs`, as [Get Started](/introduction/get-started) does, need nothing else.
+
+Set it when your catalog has a different name:
 
 ```kotlin
 ktorBatterypack {
     versionCatalog = "bp"
+    configMetadataClass = "com.example.ConfigMap"
 }
 ```
 
-**In 0.0.14-alpha, setting it has no effect.** The plugin looks up the catalog while it's being applied, which is before Gradle runs your `ktorBatterypack` block, so it always uses the default. Until that's fixed, import the Batterypack catalog as `batterypackLibs`.
+The plugin reads the block after Gradle evaluated your build script, so the order of `plugins {}` and `ktorBatterypack {}` doesn't matter. A name that doesn't match any catalog fails the build while it configures, instead of falling back to `batterypackLibs`, `libs` or the built-in version. A typo surfaces at once rather than as a Jackson version you didn't choose.
 
-When the default doesn't fit, applying the plugin fails and the build doesn't configure:
+The version must be a Jackson 3 version. The plugin builds the coordinates `tools.jackson.core:jackson-databind:<version>`, and Jackson 2 releases don't exist under that group. A catalog that pins Jackson 2, for example `jackson = "2.20.0"` in `libs`, configures fine and then fails `kspKotlin` with an unresolved dependency.
 
-- **Neither `batterypackLibs` nor `libs` exists.** Gradle reports that the catalog `libs` doesn't exist.
-- **`libs` exists but has no `jackson` version.** The plugin fails with:
-
-  ```
-  version 'jackson' not found in version catalog 'libs'
-  ```
-
-  Add `jackson = "3.1.3"` to the `[versions]` of your `libs` catalog, or import the Batterypack catalog as `batterypackLibs`.
-
-The version must be a Jackson 3 version. The plugin builds the coordinates `tools.jackson.core:jackson-databind:<version>`, and Jackson 2 releases don't exist under that group. A `libs` catalog that pins Jackson 2, for example `2.20.0`, applies fine and then fails `kspKotlin` with an unresolved dependency.
+Up to 0.0.14-alpha, applying the plugin required a `batterypackLibs` or `libs` catalog with a `jackson` version even without `configMetadataClass`, and `versionCatalog` had no effect. Both are fixed in 0.0.15-alpha.
 
 ## Configuration schema
 
@@ -169,17 +166,44 @@ The path is relative to the YAML file, hence the climb back to the project root.
 
 Up to 0.0.13-alpha, the processor also wrote `META-INF/spring-configuration-metadata.json`, the Spring Boot metadata format. That file is no longer generated. If an IDE setup or a tool of yours read it, point it at `config-schema.yaml` instead.
 
+Property types map to schema types as follows:
+
+| Kotlin type | Schema |
+|-------------|--------|
+| `String` | `type: "string"` |
+| `Int`, `Long` | `type: "integer"` |
+| `Double`, `Float` | `type: "number"` |
+| `Boolean` | `type: "boolean"` |
+| an enum, Kotlin or Java | `type: "string"` with an `enum` list of the constant names |
+| `java.time.Duration`, `kotlin.time.Duration` | `type: "string"`, so `timeout: 10s` validates |
+| `List<T>`, `Set<T>` | `type: "array"` with `items` typed by `T` |
+| `Map<String, V>` | `type: "object"` with `additionalProperties` typed by `V` |
+| a class with a primary constructor | a group, walked recursively |
+
+A `Map<String, List<String>>`, for example, becomes:
+
+```yaml
+groups:
+  type: "object"
+  additionalProperties:
+    type: "array"
+    items:
+      type: "string"
+```
+
+Up to 0.0.14-alpha, enums and durations were declared as `type: "object"`, and maps were described with `items` like lists, so the IDE flagged valid values. Regenerate the schema after upgrading; it happens on the next build.
+
 The processor has limits worth knowing:
 
 - **Only constructor properties are read.** A property whose type is a class with a primary constructor becomes a group and is walked recursively.
-- **Types are mapped coarsely.** Strings, integers, longs, booleans, floating-point numbers, lists, sets and maps get their matching schema type. Everything else, including enums and `java.time.Duration`, is declared as `type: "object"`. A YAML language server that validates against the schema then marks a valid value like `timeout: 10s` as a type error. Completion for the key still works, so treat that warning as noise.
+- **Types outside the table above are declared as `type: "object"`.** A YAML language server that validates against the schema then marks a scalar value of such a type as an error. Completion for the key still works, so treat that warning as noise.
 - **No default values are recorded.** The schema carries names, types and `@JsonPropertyDescription` texts. It can't tell the IDE what value a key falls back to.
 - **One class per build.** `configMetadataClass` names a single class, and it must be visible to KSP in the same module. If it isn't, KSP reports `ConfigurationMetadataProcessor: class com.example.ConfigMap not found` as an error and the compilation fails.
 
 ## Security notes
 
 - **The schema is packaged into your JAR.** `META-INF/config-schema.yaml` lists every config key, its type, the class names of your props classes, and every `@JsonPropertyDescription` text. It never contains values. Keep secrets and internal hostnames out of descriptions, because anyone with the image can read them.
-- **The plugin adds Jackson to the build, not to the application.** The `ksp` classpath only exists at build time, so the Jackson version in your catalog doesn't change what your application runs with.
+- **The plugin adds Jackson to the build, not to the application.** The `ksp` classpath only exists at build time, so the Jackson version the plugin picks doesn't change what your application runs with.
 - **The generated Dockerfile runs the application as root**, and the `.dockerignore` decides what enters the build context. See [Bootstrap Docker Files](/gradle-plugin/bootstrap-docker-files).
 - **Restrict the plugin repository.** The plugin resolves from the Batterypack repository. Limit that repository to the pack's groups so it can't serve anything else (see [Version Catalog security notes](/version-catalog/#security-notes)).
 

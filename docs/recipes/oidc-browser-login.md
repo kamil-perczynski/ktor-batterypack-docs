@@ -37,7 +37,7 @@ The dependencies:
 ```kotlin
 dependencies {
     implementation(ktorLibs.server.auth.oidc)
-    implementation("io.github.ktor_batterypack:ktor-batterypack-authz:0.0.14-alpha")
+    implementation(batterypackLibs.ktor.batterypack.authz)
 }
 
 kotlin {
