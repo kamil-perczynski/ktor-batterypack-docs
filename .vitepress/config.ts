@@ -72,6 +72,7 @@ export default defineConfig({
         text: "Data",
         items: [
           { text: "Database", link: "/data/database" },
+          { text: "Migrations", link: "/data/migrations" },
           { text: "Database Testing", link: "/data/database-testing" },
         ],
       },
