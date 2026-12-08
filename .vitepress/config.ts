@@ -73,6 +73,7 @@ export default defineConfig({
         items: [
           { text: "Database", link: "/data/database" },
           { text: "Migrations", link: "/data/migrations" },
+          { text: "RDS IAM Authentication", link: "/data/rds-iam" },
           { text: "Database Testing", link: "/data/database-testing" },
         ],
       },
