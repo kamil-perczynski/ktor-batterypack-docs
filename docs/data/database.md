@@ -7,10 +7,11 @@ It makes these things easy:
 - **one pool, configured in YAML**: size, timeouts, isolation level and driver properties come from `DatabaseProps`, with defaults that work for a small service,
 - **lifecycle for free**: the pool closes on shutdown, and a `ReadinessCheck` takes the instance out of rotation when the database stops answering,
 - **pool metrics**: Hikari reports active, idle and pending connections to the container's `MeterRegistry`,
-- **password-less AWS RDS**: IAM authentication replaces the static password with short-lived tokens,
 - **schema migrations** with Flyway or Liquibase, covered on [their own page](/data/migrations).
 
 The battery is a connection pool, not a data-access layer. It's built for [Exposed](https://www.jetbrains.com/exposed/) and the [example application](/example/) uses Exposed throughout, but the `DataSource` is a plain JDBC one, so jOOQ, Spring JDBC or raw JDBC work just as well.
+
+On AWS RDS, the pool can authenticate with short-lived IAM tokens instead of a password. That setup has its own page: [RDS IAM Authentication](/data/rds-iam).
 
 What it deliberately doesn't do: multiple databases (one `DataSource` per container), reactive drivers (R2DBC isn't supported), or read/write splitting.
 
@@ -160,48 +161,6 @@ database:
 
 The remaining properties (`autoCommit`, `validationTimeoutMs`, `keepaliveTimeMs`, `poolName`) behave as described in the [HikariCP documentation](https://github.com/brettwooldridge/HikariCP#gear-configuration-knobs-baby). Changing them is rarely necessary.
 
-## AWS RDS IAM authentication
-
-With RDS IAM authentication, the database accepts a short-lived token signed with AWS credentials instead of a password. Nothing secret sits in your configuration, and access is granted through IAM policies.
-
-The battery picks up any `HikariCredentialsProvider` bean and hands it to the pool. `RdsHikariCredentialsProvider` generates a fresh token for every new connection. Add the AWS SDK's RDS module, which the battery declares as optional:
-
-```kotlin
-implementation(batterypackLibs.aws.rds)
-```
-
-Then publish the provider:
-
-```kotlin
-import com.zaxxer.hikari.HikariCredentialsProvider
-import io.github.ktor_batterypack.database.RdsHikariCredentialsProvider
-import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider
-import software.amazon.awssdk.regions.Region
-
-@Singleton(binds = [HikariCredentialsProvider::class])
-fun rdsCredentials(props: DatabaseProps): RdsHikariCredentialsProvider {
-    val (host, port) = RdsHikariCredentialsProvider.extractHostAndPort(props.url)
-    return RdsHikariCredentialsProvider(
-        hostname = host,
-        port = port,
-        username = props.user,
-        region = Region.EU_CENTRAL_1,
-        credentialsProvider = DefaultCredentialsProvider.builder().build()
-    )
-}
-```
-
-The token replaces `password`, which can stay empty. A token is valid for 15 minutes, and Hikari asks for a new one only when it opens a connection. So set `maxLifetimeMs` below the token lifetime:
-
-```yaml
-database:
-  url: jdbc:postgresql://orders.abc123.eu-central-1.rds.amazonaws.com:5432/orders
-  user: orders_app
-  maxLifetimeMs: 840000   # 14 minutes, below the 15-minute token lifetime
-```
-
-With the default of 30 minutes, connections outlive their token. That doesn't break open connections, but it means the pool keeps connections authenticated by expired credentials. IAM authentication also requires TLS on the connection. Add `sslmode=require` (or stricter) to the JDBC URL.
-
 ## Readiness check
 
 The battery registers `DatabaseReadinessCheck`, which runs `SELECT 1` on a pooled connection for every readiness probe. When the query fails, the check reports `DOWN`, logs `Database health check failed` with the cause, and `/actuator/health/readiness` answers `503`. See [Health](/core/health).
@@ -214,7 +173,7 @@ The pool is closed on shutdown through an `AutoCloseable` bean, like every other
 
 ## Security notes
 
-- **The JDBC URL is logged at startup.** Keep credentials out of the URL (`?password=...`) and in `password`, or use IAM authentication. Otherwise they end up in every log aggregator that receives your startup logs.
+- **The JDBC URL is logged at startup.** Keep credentials out of the URL (`?password=...`) and in `password`, or use [IAM authentication](/data/rds-iam). Otherwise they end up in every log aggregator that receives your startup logs.
 - **Use TLS outside a private network.** Without `sslmode=require` (or `verify-full`, which also checks the server's certificate), PostgreSQL connections carry queries and results in cleartext.
 - **Don't commit the password.** Set `DATABASE_PASSWORD` as an environment variable instead (see [Configuration](/core/config#security-notes)).
 - **Leak detection logs stack traces, not data.** `leakDetectionThresholdMs` is safe to enable in production. It logs where a connection was taken, which helps find a missing `use { }`.
