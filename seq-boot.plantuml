@@ -2,44 +2,83 @@
 !theme plain
 scale 1.5
 
-participant "Application" as App
-participant "RedisStreamFetcher" as Fetcher
+participant "Koin container" as App
+participant "RedisStreamFetchers" as Fetchers
+participant "RedisStreamFetcher\n(one per group)" as Fetcher
 participant "Redis" as Redis
-participant "Background Loops" as Loops
+participant "Background loops\n(fetching, autoclaim,\nlag monitor)" as Loops
 
-== Bootstrap ==
+== Bean creation ==
 
-App -> Fetcher: startup
-activate Fetcher
+App -> Fetchers: create(listeners, redisProps)
+activate Fetchers
+Fetchers -> Fetchers: group listeners by\nconfig().consumerGroup ?:\nredis.streams.fetcher.consumerGroup
+loop each consumer group
+    Fetchers -> Fetcher: create, consumer "<group>-<8 hex>"
+end
+deactivate Fetchers
 
-note right
-    Runs before the server
-    accepts traffic
-end note
+== Startup (InitCallback) ==
 
-Fetcher -> Redis: XINFO CONSUMERS
-Redis --> Fetcher: consumer info
+App -> Fetchers: onInit()
+activate Fetchers
 
-Fetcher -> Redis: clean up idle dead consumers
-Fetcher -> Redis: XGROUP CREATE ... MKSTREAM
-Redis --> Fetcher: OK / BUSYGROUP
+loop each fetcher
+    Fetchers -> Fetcher: onInit()
+    activate Fetcher
 
-Fetcher -> Loops: start fetching, autoclaim, lag monitor
-activate Loops
+    Fetcher -> Redis: connect (setup connection)
 
-Fetcher --> App: ready
+    note right of Redis
+        Redis unreachable:
+        connect throws,
+        the boot aborts
+    end note
 
-deactivate Fetcher
+    loop each stream
+        Fetcher -> Redis: XINFO CONSUMERS stream group
+        Redis --> Fetcher: consumers
+        opt other consumer, pending = 0,\nidle > autoclaimMinIdleMs (60 s)
+            Fetcher -> Redis: XGROUP DELCONSUMER
+        end
+    end
 
-== Shutdown ==
+    loop each stream
+        Fetcher -> Redis: XGROUP CREATE stream group 0 MKSTREAM
+        Redis --> Fetcher: OK / BUSYGROUP (ignored)
+    end
 
-App -> Fetcher: close
-activate Fetcher
+    Fetcher -> Redis: close setup connection
 
-Fetcher -> Loops: cancel all loops
-destroy Loops
+    loop each loop bean
+        Fetcher -> Loops: start(consumer, listeners, group)
+        activate Loops
+        Loops -> Redis: own connection\n(ReconnectingRedisConnection)
+        Loops --> Fetcher: LoopHandle
+    end
 
-Fetcher --> App: closed
-deactivate Fetcher
+    deactivate Fetcher
+end
+
+deactivate Fetchers
+
+== Shutdown (AutoCloseable) ==
+
+App -> Fetchers: close()
+activate Fetchers
+
+loop each fetcher
+    Fetchers -> Fetcher: close()
+    activate Fetcher
+    loop each LoopHandle
+        Fetcher -> Loops: close()
+        Loops -> Loops: cancel coroutines,\nwait for them to stop
+        Loops -> Redis: close loop connection
+    end
+    deactivate Fetcher
+end
+
+deactivate Loops
+deactivate Fetchers
 
 @enduml
