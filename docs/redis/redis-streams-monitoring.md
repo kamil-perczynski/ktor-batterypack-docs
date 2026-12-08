@@ -1,6 +1,6 @@
 # Stream Monitoring
 
-Everything the streams machinery does is measured: handler duration per stream, messages reclaimed from dead consumers, and per-consumer health. All of it flows through Micrometer to [/actuator/prometheus](/observability/metrics#prometheus-endpoint) — no extra wiring, no scraping config beyond what [Metrics](/observability/metrics) already sets up.
+Everything the streams machinery does is measured: handler duration per stream, messages reclaimed from dead consumers, and per-consumer health. All of it flows through Micrometer to [/actuator/prometheus](/observability/metrics#the-prometheus-endpoint) — no extra wiring, no scraping config beyond what [Metrics](/observability/metrics) already sets up.
 
 You read these metrics to answer three production questions: are handlers fast, are messages flowing, and is anything stuck. This page is the reference; what the numbers mean operationally is in [Reading consumer health](#reading-consumer-health).
 
