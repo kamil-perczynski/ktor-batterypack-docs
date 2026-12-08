@@ -112,8 +112,13 @@ export default defineConfig({
         ],
       },
       {
+        text: "Security",
+        items: [{ text: "Authorization", link: "/security/authz" }],
+      },
+      {
         text: "Recipes",
         items: [
+          { text: "OIDC Browser Login", link: "/recipes/oidc-browser-login" },
           { text: "Swagger UI", link: "/recipes/swagger-ui" },
           { text: "htmx UI", link: "/recipes/htmx-ui" },
         ],
