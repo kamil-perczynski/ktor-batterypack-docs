@@ -64,13 +64,18 @@ Sampled from [XINFO CONSUMERS](https://redis.io/docs/latest/commands/xinfo-consu
 | `idle` | milliseconds since the consumer last tried to read or claim |
 | `inactive` | milliseconds since the consumer last actually received or claimed messages; `-1` when it never did, or when Redis is older than 7.2 |
 
-The `consumer` tag is the consumer's name, the group plus a random suffix, new on every start. Each deployment therefore creates new series, and the old ones disappear once the old consumer is removed from Redis.
+Each sample replaces the previous values of its consumer group. The `consumer` tag is the consumer's name, the group plus a random suffix, new on every start. Each deployment therefore creates new series, and the old ones disappear once the old consumer is removed from Redis.
 
-**In 0.0.14-alpha, these gauges don't update.** Each sample is registered with Micrometer's `MultiGauge.register(rows)`, which keeps the value of a row it already knows instead of replacing it. A consumer's `pending`, `idle` and `inactive` stay at their first sampled value for as long as the consumer exists. New consumers appear and removed ones disappear correctly. Until this is fixed, read the values from Redis directly, as shown in the next section, and don't alert on `redis_stream_info`.
+Two things about the series are easy to get wrong in a query:
+
+- **Every instance reports the whole group.** The lag monitor reads `XINFO CONSUMERS`, which lists every consumer of the group, not only the instance's own. With three instances, each consumer appears three times, once per scraped instance. Aggregate with `max by (stream, consumerGroup, consumer)` instead of `sum`, or the numbers triple.
+- **Groups are independent.** Each consumer group keeps its own set of gauges. A sample from one group doesn't touch the gauges of another, and a group's gauges are removed when its consumer shuts down.
+
+Up to 0.0.14-alpha, these gauges kept their first sampled value for as long as the consumer existed, and with more than one group, each group's sample removed the other groups' gauges. If you still run 0.0.14-alpha, read the values from Redis directly, as shown in the next section, and don't alert on `redis_stream_info`.
 
 ## Reading consumer health
 
-You can read the same values the gauges sample with `redis-cli`, one stream and group at a time:
+The gauges carry the values of [XINFO CONSUMERS](https://redis.io/docs/latest/commands/xinfo-consumers/), at most 30 seconds old. When you need them right now, read them with `redis-cli`, one stream and group at a time:
 
 ```bash
 redis-cli XINFO CONSUMERS wallet_events billing
@@ -91,9 +96,9 @@ The values tell you which of three states a consumer is in.
 
 **Flowing.** `idle` stays below `fetchingTimeout` (5 seconds), because the fetching loop starts a new read at least that often. `pending` is zero, or briefly up to one batch (100 by default) while the batch is handled. `inactive` grows on a quiet stream. That's normal, it only means no messages arrived.
 
-**Stuck.** `idle` goes well beyond 5 seconds while `pending` stays above zero. The fetching loop isn't reading, because it waits for the current batch, and a handler in it hasn't returned. A throwing handler doesn't cause this, because failed messages [are acknowledged too](/redis/redis-streams#delivery-guarantees). Look for a handler that hangs on a lock or a remote call without a timeout. After 60 seconds, the autoclaim loop starts reclaiming the stuck messages and handles them a second time.
+**Stuck.** `idle` goes well beyond 5 seconds while `pending` stays above zero. The fetching loop isn't reading, because it waits for the current batch, and a handler in it hasn't returned. `idle` doesn't grow without limit, though: the instance's own autoclaim pass also counts as an attempt to read, so it falls back to zero every 30 seconds while `inactive` keeps growing. A single `idle` sample therefore can't tell stuck from flowing. Confirm with `XINFO CONSUMERS` over a few seconds, and with [XPENDING](https://redis.io/docs/latest/commands/xpending/), which shows how long each pending message has been held. A throwing handler doesn't cause this, because failed messages [are acknowledged too](/redis/redis-streams#delivery-guarantees). Look for a handler that hangs on a lock or a remote call without a timeout. After 60 seconds, the autoclaim loop starts reclaiming the stuck messages and handles them a second time.
 
-**Dead.** `idle` grows into minutes. If `pending` is above zero, the consumer crashed with messages in flight: its `pending` drops as other consumers reclaim the messages, and `redis.stream.autoclaim.reclaimed` grows. If `pending` is zero, it's a leftover from an earlier run. It stays listed until an instance of the same group starts again and removes it. Seeing one leftover per instance after each deployment is normal.
+**Dead.** `idle` grows into minutes. If `pending` is above zero, the consumer crashed with messages in flight: within 60 to 90 seconds, another consumer reclaims all of them in one pass, its `pending` drops to zero, and `redis.stream.autoclaim.reclaimed` grows. If `pending` is zero, it's a leftover from an earlier run. It stays listed until an instance of the same group starts again and removes it. Seeing one leftover per instance after each deployment is normal.
 
 ## Alerting
 
@@ -103,6 +108,8 @@ The following rules cover the failure modes the metrics can see. The thresholds 
 - **Crashes.** `increase(redis_stream_autoclaim_reclaimed_total[10m]) > 0` outside deployment windows. Instances are dying, or handlers are slower than 60 seconds, with messages in flight.
 - **Unstable connection.** `increase(redis_stream_connection_failures_total[5m]) > 3`. A single reconnect after a Redis failover is expected. Repeated ones mean Redis is down, or a network device keeps dropping idle connections.
 - **Slow handlers.** `redis_stream_listener_duration_seconds{quantile="0.99"} > 1` for 10 minutes. The slowest handlers take more than one second. The `stream` tag names the culprit. Every slow message also holds back the rest of its group (see [Ordering](/redis/redis-streams#ordering)).
+
+A handler stuck for longer than `autoclaimMinIdleMs` (60 seconds) is caught by the crash rule above. Its messages are reclaimed, possibly by the same instance, and `redis.stream.autoclaim.reclaimed` grows. There's no reliable rule on `redis_stream_info` for this case. Its `idle` is reset by the autoclaim pass about every 30 seconds, and the lag monitor samples about every 30 seconds too, so the two loops can stay in step for hours with every sample landing right after a reset.
 
 The `redis` readiness check doesn't cover any of this. It pings Redis and nothing more, so a stream can be completely stuck while readiness reports `UP`.
 

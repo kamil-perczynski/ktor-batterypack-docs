@@ -8,7 +8,7 @@ You want to read this page when you want to:
 - know what the application does while Redis is down or a connection silently dies,
 - tune the reclaim settings to how fast you need to recover from a crash.
 
-Every step maps onto a Redis command, and the [source](https://github.com/kamil-perczynski/ktor-batterypack/tree/0.0.14-alpha/ktor-batterypack-redis/src/main/kotlin/io/github/ktor_batterypack/redis_stream) is short enough to read alongside.
+Every step maps onto a Redis command, and the [source](https://github.com/kamil-perczynski/ktor-batterypack/tree/0.0.15-alpha/ktor-batterypack-redis/src/main/kotlin/io/github/ktor_batterypack/redis_stream) is short enough to read alongside.
 
 ## From listeners to consumers
 
@@ -47,7 +47,7 @@ Each consumer runs three loops. Each loop is a coroutine on `Dispatchers.IO` wit
 | Loop | Name in logs and metrics | Command | Cadence |
 |------|--------------------------|---------|---------|
 | Fetching | `stream-fetching` | `XREADGROUP` | blocks up to 5 seconds, up to 100 messages per batch |
-| Autoclaim | `autoclaim` | `XAUTOCLAIM` | every 30 seconds, up to 10 messages per stream |
+| Autoclaim | `autoclaim` | `XAUTOCLAIM` | every 30 seconds, all idle pending messages, 10 per call |
 | Lag monitor | `lag-monitor` | `XINFO CONSUMERS` | every 30 seconds |
 
 The loop beans are singletons shared by all consumers. Each call to `start()` opens a new connection and a new coroutine scope, and returns a `LoopHandle` that cancels the loop and closes its connection. That's how one set of loop beans serves any number of consumer groups.
@@ -67,21 +67,24 @@ WARN  RedisStreamFetchingLoop - Consumer group billing is missing, recreating it
 
 ### Autoclaim
 
-Every `autoclaimIntervalMs` (30 seconds), the autoclaim loop runs [XAUTOCLAIM](https://redis.io/docs/latest/commands/xautoclaim/) on each stream. It takes over up to `autoclaimCount` (10) messages that have been pending for longer than `autoclaimMinIdleMs` (60 seconds), no matter which consumer holds them, and handles them through the same processing as fresh messages:
+Every `autoclaimIntervalMs` (30 seconds), the autoclaim loop runs a pass over each stream, one stream after another. A pass starts [XAUTOCLAIM](https://redis.io/docs/latest/commands/xautoclaim/) at cursor `0-0`. Redis takes over up to `autoclaimCount` (10) messages that have been pending for longer than `autoclaimMinIdleMs` (60 seconds), no matter which consumer holds them, and returns them with the cursor to continue from. The loop handles the messages through the same processing as fresh messages, then calls `XAUTOCLAIM` again from that cursor. The pass ends when Redis returns `0-0`, which means it scanned the whole pending list:
 
 ```
+INFO  RedisStreamAutoclaimLoop - Reclaiming 10 pending message(s) from stream wallet_events
+INFO  RedisStreamAutoclaimLoop - Reclaiming 10 pending message(s) from stream wallet_events
 INFO  RedisStreamAutoclaimLoop - Reclaiming 3 pending message(s) from stream wallet_events
 ```
 
-Each pass adds the number to the [`redis.stream.autoclaim.reclaimed`](/redis/redis-streams-monitoring#metrics-reference) counter. Three consequences of how it works are easy to miss:
+Each call that reclaims something adds the number to the [`redis.stream.autoclaim.reclaimed`](/redis/redis-streams-monitoring#metrics-reference) counter. The 30 seconds count from the end of a pass, so a long pass delays the next one. Four consequences of how it works are easy to miss:
 
-- **Recovery from a large crash takes minutes.** One pass reclaims at most 10 messages per stream, so one instance reclaims at most 20 per minute and stream. A consumer that crashed while holding a full batch of 100 leaves 100 pending messages, and a single surviving instance needs ten passes, about five minutes, to work through them. More instances share the work. If that's too slow, raise `autoclaimCount` or lower `fetchingCount`.
+- **One pass recovers a whole crash, at handler speed.** A consumer that crashed while holding a full batch of 100 leaves 100 pending messages. The next pass reclaims all of them, in ten calls of 10, and handles each group of 10 before claiming the next. Recovery takes 60 to 90 seconds plus the time your handlers need for 100 messages. The messages of one step are handled one after another, so raising `autoclaimCount` saves round trips but doesn't make recovery noticeably faster.
+- **A backlog isn't split between instances.** Reclaiming resets a message's idle time, so a message claimed by one instance is invisible to the passes of the others for the next 60 seconds. The passes don't coordinate. Usually the first instance to run one takes the whole backlog, and another instance only gets a share if its pass happens to run at the same time.
 - **A handler slower than 60 seconds runs twice.** The idle time of a pending message counts from its delivery, not from when your handler started, and a live consumer's messages are reclaimed just like a dead one's. A handler still running after 60 seconds has its message reclaimed and handled a second time, possibly while the first run is still going. Keep handlers well under `autoclaimMinIdleMs`, or raise it.
 - **Reclaimed messages run next to fresh ones.** The autoclaim loop processes its messages in its own coroutine, in parallel with the fetching loop. The same listener can be called from both loops at the same time, and a reclaimed message arrives after newer ones of the same stream. Listeners must be safe to call concurrently.
 
 ### Lag monitor
 
-Every `lagCheckIntervalMs` (30 seconds), the lag monitor reads `XINFO CONSUMERS` for each stream and publishes `pending`, `idle` and `inactive` per consumer as gauges. It only observes. When Redis answers a read with an error, the error is logged at DEBUG and the stream is left out of that sample, so its gauges disappear until the next successful read. What to do with the numbers is on [Stream Monitoring](/redis/redis-streams-monitoring).
+Every `lagCheckIntervalMs` (30 seconds), the lag monitor reads `XINFO CONSUMERS` for each stream and publishes `pending`, `idle` and `inactive` per consumer as gauges. Each sample replaces the previous values of its consumer group. Every group keeps its own set, so a second group's lag monitor doesn't touch the first group's gauges, and a group's gauges are removed when its consumer shuts down. It only observes. When Redis answers a read with an error, the error is logged at DEBUG and the stream is left out of that sample, so its gauges disappear until the next successful read. What to do with the numbers is on [Stream Monitoring](/redis/redis-streams-monitoring).
 
 ## Processing a batch
 
@@ -140,7 +143,7 @@ The loop retries forever. A Redis outage pauses consumption and floods the log w
 
 ## Shutdown
 
-On shutdown, `RedisStreamFetchers` closes every consumer. Each `LoopHandle` cancels its coroutines, waits for them to stop, and closes its connection.
+On shutdown, `RedisStreamFetchers` closes every consumer. Each `LoopHandle` cancels its coroutines, waits for them to stop, and closes its connection. The lag monitor's handle also removes its group's gauges, so a stopped consumer doesn't leave its last values behind.
 
 A handler that's running is cancelled at its next suspension point. Its message is acknowledged all the same, because the `XACK` runs in `finally`. The handler's work is cut short, and the message isn't redelivered. A handler that never suspends, such as one making a blocking JDBC call, isn't interrupted, and shutdown waits until it returns.
 
@@ -154,7 +157,7 @@ A handler that's running is cancelled at its next suspension point. Its message 
 | Consumer group deleted | the fetching loop logs `NOGROUP`, waits 5 seconds, and recreates the group at offset `0` |
 | Listener throws | logged, recorded with the exception class, acknowledged; not retried |
 | Handler runs longer than 60 seconds | the message is reclaimed and handled again, possibly in parallel |
-| Instance crashes mid-batch | its messages stay pending; surviving instances reclaim up to 10 per stream every 30 seconds, the first ones after 60 to 90 seconds |
+| Instance crashes mid-batch | its messages stay pending; after 60 to 90 seconds, one surviving instance reclaims all of them in a single pass, 10 at a time |
 | Connection breaks mid-batch | unacknowledged messages are reclaimed after 60 to 90 seconds; the message whose acknowledgement failed is handled twice |
 | Instance shut down mid-handler | the handler is cancelled and its message acknowledged; the work is lost |
 | Redis restarts with persistence | groups and pending lists survive; consumers reconnect and continue where they left off |

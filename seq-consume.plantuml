@@ -37,16 +37,18 @@ end
 == Crash recovery ==
 
 loop every 30 s, each stream
-    Claim -> Redis: XAUTOCLAIM stream group consumer\n60000 0-0 COUNT 10
-    Redis --> Claim: messages pending > 60 s,\nfrom any consumer
+    loop until the cursor returns 0-0
+        Claim -> Redis: XAUTOCLAIM stream group consumer\n60000 <cursor> COUNT 10
+        Redis --> Claim: next cursor, up to 10 messages\npending > 60 s, from any consumer
 
-    opt messages reclaimed
-        Claim -> Met: redis.stream.autoclaim.reclaimed
-        Claim -> Proc: processMessages(reclaimed)
-        activate Proc
-        Proc -> Lsn: onMessage
-        Proc -> Redis: XACK
-        deactivate Proc
+        opt messages reclaimed
+            Claim -> Met: redis.stream.autoclaim.reclaimed
+            Claim -> Proc: processMessages(reclaimed)
+            activate Proc
+            Proc -> Lsn: onMessage
+            Proc -> Redis: XACK
+            deactivate Proc
+        end
     end
 end
 
