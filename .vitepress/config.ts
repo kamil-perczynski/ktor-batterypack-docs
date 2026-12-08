@@ -51,6 +51,7 @@ export default defineConfig({
           { text: "Dependency Injection", link: "/core/dependency-injection" },
           { text: "OpenAPI Generator ⭐", link: "/core/openapi-generator" },
           { text: "Controllers", link: "/core/controllers" },
+          { text: "Ktor Plugins", link: "/core/ktor-plugins" },
           { text: "Exception Handling", link: "/core/exceptions" },
           { text: "Lifecycle", link: "/core/lifecycle" },
           { text: "Request Binding", link: "/core/request-binding" },
