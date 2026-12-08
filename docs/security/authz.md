@@ -15,11 +15,11 @@ What it deliberately doesn't do: verify tokens, log users in, check ownership of
 
 ## Dependency
 
-The module isn't in the version catalog in 0.0.14-alpha, so add it by coordinates. It compiles against Ktor's OIDC plugin without bringing it, so add that too if you build `JwtAuth` from OIDC tokens:
+Take the module from the [version catalog](/version-catalog/). It compiles against Ktor's OIDC plugin without bringing it, so add that too if you build `JwtAuth` from OIDC tokens:
 
 ```kotlin
 dependencies {
-    implementation("io.github.ktor_batterypack:ktor-batterypack-authz:0.0.14-alpha")
+    implementation(batterypackLibs.ktor.batterypack.authz)
     implementation(ktorLibs.server.auth.oidc)
 }
 ```

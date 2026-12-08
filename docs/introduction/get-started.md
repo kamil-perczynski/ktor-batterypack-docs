@@ -37,14 +37,14 @@ dependencyResolutionManagement {
         mavenCentral()
     }
     versionCatalogs {
-        create("batterypackLibs").from("io.github.ktor_batterypack:ktor-batterypack-versions-catalog:0.0.14-alpha")
+        create("batterypackLibs").from("io.github.ktor_batterypack:ktor-batterypack-versions-catalog:0.0.15-alpha")
     }
 }
 ```
 
 The catalog pins every battery and the stack it was tested against. See [Version Catalog](/version-catalog/) for what that buys you and how to use it well.
 
-Keep the catalog name `batterypackLibs`. The Gradle plugin from step 2 reads the Jackson version for its KSP processor from a catalog with that name. If it doesn't find one, it falls back to a catalog named `libs`, and the build fails when that catalog is missing or has no `jackson` version.
+Keep the catalog name `batterypackLibs`. Every snippet in these docs uses it, so with another name you translate each one you copy. The Gradle plugin from step 2 also looks for it first when it generates a [configuration schema](/gradle-plugin/#configuration-schema).
 
 ### 2. Apply plugins and add the Core dependency
 

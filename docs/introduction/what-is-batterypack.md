@@ -72,7 +72,7 @@ The opinions stop at the border, though. Plain Koin definitions remain valid nex
 
 ## Honest costs
 
-- **Alpha.** The current release is `0.0.14-alpha`. APIs can and do shift between tags. In 0.0.14-alpha alone, the Redis streams moved to a new package and require a consumer group, and `configureKtorServer` stopped installing Ktor plugins inline. Pin an exact version and expect some migration on upgrade.
+- **Alpha.** The current release is `0.0.15-alpha`. APIs can and do shift between tags. In 0.0.14-alpha alone, the Redis streams moved to a new package and require a consumer group, and `configureKtorServer` stopped installing Ktor plugins inline. Pin an exact version and expect some migration on upgrade.
 - **JDK 25.** The batteries build with a Java 25 toolchain. Older JDKs are not a supported target.
 - **Opinions bind.** If your stack is kotlinx.serialization-first, or you want a different DI container, Batterypack is working against you, not for you.
 - **Singletons only.** Every bean is a singleton; there is no request-scoped injection. Per-request state belongs in `call.attributes`.

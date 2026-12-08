@@ -16,8 +16,8 @@ export default defineConfig({
       { text: "Home", link: "/" },
       { text: "Get Started", link: "/introduction/get-started" },
       {
-        text: "0.0.14-alpha",
-        link: "https://github.com/kamil-perczynski/ktor-batterypack/releases/tag/0.0.14-alpha",
+        text: "0.0.15-alpha",
+        link: "https://github.com/kamil-perczynski/ktor-batterypack/releases/tag/0.0.15-alpha",
       },
     ],
 
