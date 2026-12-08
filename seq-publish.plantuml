@@ -4,16 +4,25 @@ scale 1.5
 
 participant "Application" as App
 participant "RedisStreamPublisher" as Pub
+participant "Shared Lettuce\nconnection" as Conn
 participant "Redis" as Redis
 
-App -> Pub: publish(event, headers)
+App -> Pub: publish(stream, payload,\nheaders, retentionDuration?)
 activate Pub
 
-Pub -> Pub: serialize to JSON
-Pub -> Redis: XADD stream _p=json headers...
-Redis --> Pub: message id
-
-Pub --> App: message id
+Pub -> Pub: serialize payload to JSON
+Pub -> Pub: minId = now - retention\n(default 2 h)
+Pub -> Conn: XADD stream MINID ~ minId *\n_p json header fields... (async)
+Pub --> App: returns, nothing to wait for
 deactivate Pub
+
+note right of Conn
+    Redis unreachable:
+    the command waits in memory
+    and is sent after the reconnect
+end note
+
+Conn -> Redis: XADD
+Redis --> Conn: entry id (discarded)
 
 @enduml
