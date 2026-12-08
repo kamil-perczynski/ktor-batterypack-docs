@@ -112,6 +112,13 @@ export default defineConfig({
         ],
       },
       {
+        text: "Recipes",
+        items: [
+          { text: "Swagger UI", link: "/recipes/swagger-ui" },
+          { text: "htmx UI", link: "/recipes/htmx-ui" },
+        ],
+      },
+      {
         text: "Example Application",
         items: [{ text: "Example", link: "/example/" }],
       },
